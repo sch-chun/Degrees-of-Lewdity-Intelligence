@@ -61,3 +61,16 @@ jobs:
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish rolling latest release
+        if: contains(github.event.head_commit.message, '[release]')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest DOLI build
+          make_latest: true
+          body: |
+            Auto-built DOLI.mod.zip for Degrees of Lewdity 0.5.12.13 from master.
+          files: "*.mod.zip"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
