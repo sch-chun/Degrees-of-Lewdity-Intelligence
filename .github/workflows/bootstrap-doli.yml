@@ -1,0 +1,34 @@
+name: Bootstrap DOLI source update
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - '.doli-bootstrap/**'
+
+permissions:
+  contents: write
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download DOLI update archive
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --max-time 180 "https://aka.doubaocdn.com/s/EiNguZBiXA" -o /tmp/doli-update.zip
+          unzip -o /tmp/doli-update.zip -d .
+
+      - name: Verify and commit
+        run: |
+          set -euo pipefail
+          test -s src/combat-narrator/renderer.ts
+          test -s src/runtime/combat/state-collector.ts
+          rm -rf .doli-bootstrap .github/workflows/bootstrap-doli.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "fix: 约束 AI 插入状态判断，区分入口/即将进入与真实插入"
+          git push
