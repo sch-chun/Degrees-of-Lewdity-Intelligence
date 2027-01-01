@@ -52,6 +52,14 @@ export interface IntentSnapshot {
   lefttarget: number | string;
   righttarget: number | string;
   feettarget: number | string;
+  penistarget: number | string;
+  vaginatarget: number | string;
+  anustarget: number | string;
+  chesttarget: number | string;
+  thightarget: number | string;
+  /** Second partner slot for double penetration. */
+  vaginadoubletarget: number | string;
+  anusdoubletarget: number | string;
 }
 
 /** State delta between two consecutive snapshots. */
@@ -67,6 +75,10 @@ export interface DeltaSnapshot {
   enemyArousalDelta: number;
   enemyAngerDelta: number;
   enemyTrustDelta: number;
+  /** Increase of `$enemywounded` this turn (an enemy was wounded). */
+  enemyWoundedDelta: number;
+  /** Increase of `$enemyejaculated` this turn (an enemy ejaculated). */
+  enemyEjaculatedDelta: number;
   // ── Body-part changes ──
   bodyUseChanges: FieldChange[];
   bodyStateChanges: FieldChange[];
@@ -86,6 +98,23 @@ export interface DeltaSnapshot {
   playerOrgasmTriggered: boolean;
   /** How many orgasms occurred this turn (usually 1, can be >1 in edge cases). */
   orgasmCountDelta: number;
+  // ── Enemy climax / ejaculation signals ──
+  /**
+   * NPC slots whose `orgasms` counter increased this passage.
+   * Multi-orgasm enemies (`maxOrgasms > 1`) climax here mid-fight while
+   * combat continues (`setupMidOrgasm`).
+   */
+  npcOrgasmIncrements: { npcSlot: number; from: number; to: number; maxOrgasms: number | null }[];
+  /** `$ejaculatingMid` was set on this passage (mid-fight climax; combat continues). */
+  midOrgasmTriggered: boolean;
+  /**
+   * Player statistics (`state.stats`) whose value changed this passage.
+   * Used to detect enemy ejaculation: DoL's `<<ejaculation>>` widget bumps
+   * `$ejacstat` + one or more `*ejacstat` location counters.
+   */
+  statChanges: FieldChange[];
+  /** Body-liquid amount changes on the player this passage. */
+  bodyLiquidChanges: { part: string; liquid: LiquidType; from: number; to: number }[];
   // ── NPC display-name changes (for name_alias_switch) ──
   nameChanges: { npcSlot: number; from: string; to: string }[];
 }
@@ -130,6 +159,85 @@ export interface WorldSnapshot {
   gameTimeStamp: number;
 }
 
+/** Player anatomy / stable physical traits. */
+export interface PlayerAnatomySnapshot {
+  /** Physical sex code ($player.sex: "m" | "f" | "h"). */
+  sex: string;
+  /** Body gender presentation code ($player.gender_body). */
+  genderBody: string;
+  hasPenis: boolean;
+  hasVagina: boolean;
+  hasBalls: boolean;
+  /** Raw penis size (-2..4); only meaningful when `hasPenis` is true. */
+  penisSize: number;
+  /** Raw breast size (0..12). */
+  breastSize: number;
+  /** Raw bottom size (0..8). */
+  bottomSize: number;
+  /** Raw balls size (0..4). */
+  ballsSize: number;
+  /** Whether the player currently wears a condom ($player.condom). */
+  condom: boolean;
+}
+
+/** Natural lubrication / wetness per body part (0–120). */
+export interface PlayerWetnessSnapshot {
+  vagina: number | null;
+  penis: number | null;
+  anus: number | null;
+}
+
+/** Pregnancy awareness-gated summary for the player. */
+export interface PlayerPregnancySnapshot {
+  /** Whether the player is actually carrying an active pregnancy. */
+  active: boolean;
+  /** Whether the player character is aware of the pregnancy. */
+  aware: boolean;
+  /** Gestation progress percentage (0–100); only populated when active && aware. */
+  progressPercent: number | null;
+  /** Days until the due date; only populated when active && aware. */
+  daysUntilDue: number | null;
+}
+
+/**
+ * Physiological / menstrual cycle summary from DoL's fertility cycle system.
+ *
+ * Phase is a derived, stable English key:
+ * disabled | inactive | menstrual | follicular | fertile | ovulation |
+ * luteal | pregnant | recovering | unknown
+ */
+export interface PlayerCycleSnapshot {
+  /** Whether the fertility cycle system is enabled ($settings.fertilityCycleEnabled). */
+  enabled: boolean;
+  /** Whether the menstruation cycle is active for this body. */
+  running: boolean;
+  /** Raw DoL cycle state ($sexStats.vagina.menstruation.currentState). */
+  state: string;
+  /** Derived cycle phase (see interface doc). */
+  phase: string;
+  /** Current day within the cycle (0-based; DoL advances in 0.5-day ticks). */
+  currentDay: number | null;
+  /** Total length of the current cycle in days. */
+  currentDaysMax: number | null;
+  /** Whether today falls inside the fertile window (from DoL cycle stages). */
+  fertileWindow: boolean;
+  /** In-game fertility risk label today (very safe / safe / somewhat safe / risky / dangerous). */
+  pregnancyRisk: string | null;
+  /** Post-pregnancy recovery stage (0–4) while currentState is "recovering". */
+  recoveryStage: number | null;
+  /** Remaining recovery time in days while currentState is "recovering". */
+  recoveryDaysLeft: number | null;
+  /** Pregnancy status with awareness gating. */
+  pregnancy: PlayerPregnancySnapshot;
+}
+
+/** Penetration pain per body part (0–6). */
+export interface PlayerPenetrationPainSnapshot {
+  vaginal: number;
+  anal: number;
+  penis: number;
+}
+
 /** Player combat-relevant state. */
 export interface PlayerSnapshot {
   gender: string;
@@ -145,14 +253,36 @@ export interface PlayerSnapshot {
   control: number;
   controlMax: number;
   submissive: number;
+  /** Willpower pool ($willpower / $willpowermax). */
+  willpower: number;
+  willpowerMax: number;
+  /** Physique pool ($physique / $physiquemax). */
+  physique: number;
+  physiqueMax: number;
   /** In-combat orgasm counter (0–25). Sourced from `$orgasmcount`. */
   orgasmCount: number;
   /** Body-part occupation map (e.g. mouthuse → "penis"). */
   bodyUse: Record<string, string | number>;
   /** Body-part detailed state (e.g. vaginastate → "penetrated"). */
   bodyState: Record<string, string | number>;
+  /**
+   * Extra body status flags not covered by bodyUse/bodyState:
+   * head/front/back/chest restraint & swarm coverage, nipple states,
+   * arm grip states, bound-carry flags, clothing struggle flags, neck use.
+   */
+  bodyStatus: Record<string, string | number>;
+  /** Bruise severity per body part (only entries > 0). */
+  bruises: Record<string, number>;
+  /** Natural wetness per part (0–120), `null` when the part does not exist. */
+  wetness: PlayerWetnessSnapshot;
+  /** Penetration pain per part (0–6). */
+  penetrationPain: PlayerPenetrationPainSnapshot;
   /** Virginity map (true = still virgin). */
   virginity: Record<string, boolean>;
+  /** Physical anatomy / body traits. */
+  anatomy: PlayerAnatomySnapshot;
+  /** Menstrual / fertility cycle and pregnancy summary. */
+  cycle: PlayerCycleSnapshot;
 
   bodyLiquid: Record<string, BodyLiquidSnapshot>;
   /** Active status effects relevant to combat. */
@@ -162,6 +292,9 @@ export interface PlayerSnapshot {
     possessed: boolean;
     drunk: number;
     drugged: number;
+    hypnotised: number;
+    medicated: number;
+    hallucinogen: number;
     orgasmCooldown: number;
     panicViolence: number;
     panicParalysis: number;
@@ -207,6 +340,12 @@ export interface NpcSnapshot {
     pronoun: string;
     gender: string;
     type: string;
+    /** Whether this NPC is a monster rather than a normal human/beast. */
+    monster: boolean;
+    /** Whether this NPC is a teen (game flag `teen`). */
+    teen: boolean;
+    /** Whether this NPC is wearing a strap-on. */
+    strapon: boolean;
   };
   /** NPC body-part targeting. */
   body: {
@@ -225,6 +364,20 @@ export interface NpcSnapshot {
   insecurity: string;
   penisSize: number;
   active: boolean;
+  /** NPC encounter state (e.g. "pursuit", "attack", "stalk"), empty when unset. */
+  state: string;
+  /** Pursuit distance (null when the game does not expose one). */
+  distance: number | null;
+  /** Chastity devices worn by the NPC, per body part (empty when none). */
+  chastity: Record<string, string>;
+  /** Condom status (null when the NPC has no condom record). */
+  condom: { worn: boolean; willUse: boolean } | null;
+  /** Orgasms reached by this NPC in this encounter. */
+  orgasms: number;
+  /** Max orgasms this NPC can reach (null when unset). */
+  maxOrgasms: number | null;
+  /** NPC worn clothing per slot (naked slots omitted). */
+  clothes: { slot: string; name: string; integrity: number }[];
   /** NPC virginity map (true = still virgin). */
   virginity: Record<string, boolean>;
   /**
@@ -248,6 +401,64 @@ export interface CombatSnapshot {
   enemyAnger: number;
   enemyAngerMax: number;
   enemyTrust: number;
+  /** Enemy strength budget ($enemystrength). */
+  enemyStrength: number;
+  /** How many times enemies have been wounded this encounter ($enemywounded). */
+  enemyWounded: number;
+  /** How many times enemies have ejaculated this encounter ($enemyejaculated). */
+  enemyEjaculated: number;
+  /** Combat type ($combattype, e.g. "gang", "train"; "0" when unset). */
+  combatType: string;
+  /** Combat goal ($combatgoal, e.g. "strip", "confront"). */
+  combatGoal: string;
+  /** Whether any enemy is a monster ($monster). */
+  monster: boolean;
+  /** Whether the partner is submissive ($npcSub). */
+  npcSub: boolean;
+  /** Index of the currently active enemy in a train/pursuit ($active_enemy). */
+  activeEnemy: number;
+  /** Glory hole scene ($gloryhole). */
+  gloryhole: boolean;
+  /** Wall type when position is "wall" ($walltype). */
+  wallType: string;
+  /** Whether the encounter has entered its finishing phase ($finish). */
+  finish: boolean;
+  /**
+   * True when this snapshot belongs to the closing passage after combat has
+   * ended (DoL `<<endcombat>>` already ran: `$combat` is 0).
+   */
+  finale: boolean;
+  /**
+   * On a finale snapshot: where the enemy climax/ejaculation happened.
+   * - `this_passage`  — the closing passage itself executed `<<ejaculation>>`
+   * - `previous_turn` — the last active turn already narrated the climax
+   * - `none`          — combat ended without an enemy climax (defeat / escape)
+   * - `null`          — not a finale snapshot
+   */
+  finaleClimax: 'this_passage' | 'previous_turn' | 'none' | null;
+  /**
+   * True when `$ejaculatingMid` is set: a multi-orgasm enemy climaxed
+   * mid-fight and combat continues (arousal was halved by `setupMidOrgasm`).
+   */
+  midOrgasm: boolean;
+  // ── Environment / hazards ──
+  /** Audience size ($audience). */
+  audience: number;
+  audienceArousal: number;
+  audienceExcitement: number;
+  underwater: boolean;
+  oxygen: number;
+  oxygenMax: number;
+  suffocating: boolean;
+  /** Active / max tentacles ($tentacles.active / $tentacles.max). */
+  tentacleActive: number;
+  tentacleMax: number;
+  /** Vore progression state (0 when not swallowed). */
+  voreStage: number;
+  voreCreature: number | string;
+  voreStrength: number;
+  voreStruggle: number;
+  swallowed: boolean;
 }
 
 /** Clothing item state (per-slot). */
@@ -260,6 +471,10 @@ export interface ClothingSlotSnapshot {
   exposed: number;
   vaginaExposed: number;
   anusExposed: number;
+  /** Wetness amount for this layer if the game exposes one (0 otherwise). */
+  wet: number;
+  /** Wetness visual stage (0–3) for this layer if available. */
+  wetStage: number;
 }
 
 /** Full State Snapshot — §3.2 aggregate. */

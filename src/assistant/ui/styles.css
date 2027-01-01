@@ -483,6 +483,21 @@
   color: var(--doli-text-muted);
   margin-bottom: 4px;
 }
+
+/* Reasoning <details>: summary is the clickable "Reasoning · N chars" header */
+.doli-reasoning .doli-section-title {
+  cursor: pointer;
+  user-select: none;
+  margin-bottom: 0;
+}
+
+.doli-reasoning .doli-section-title:hover {
+  color: var(--doli-text-secondary);
+}
+
+.doli-reasoning[open] .doli-section-title {
+  margin-bottom: 4px;
+}
 .doli-reasoning-text {
   margin: 0;
   white-space: pre-wrap;
@@ -582,6 +597,24 @@
 .doli-send-btn:hover {
   background: var(--doli-bg-elevated);
   border-color: var(--doli-text-primary);
+}
+
+/* Mid-request the same button becomes "stop" */
+.doli-send-btn-stop {
+  color: var(--doli-danger);
+  border-color: var(--doli-danger);
+}
+
+.doli-send-btn-stop:hover {
+  background: var(--doli-bg-elevated);
+  border-color: var(--doli-danger);
+}
+
+/* Hint shown when the user aborts before any text arrived */
+.doli-stopped-hint {
+  color: var(--doli-text-muted);
+  font-size: 12px;
+  font-style: italic;
 }
 
 /* ── Placeholder / Empty State ── */

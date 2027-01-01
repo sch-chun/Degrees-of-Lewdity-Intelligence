@@ -13,6 +13,11 @@ import { t } from '../utils/i18n/index.js';
 import { safeFetch } from '../utils/safe-json.js';
 import { createToolSet, getToolNames } from './tools/index.js';
 import { LLMError, LLMErrorType, classifyError } from './llm.js';
+import {
+  buildThinkingProviderOptions,
+  resolveProviderName,
+  type ThinkingEffort,
+} from './provider-options.js';
 import type { BrowserSettings } from '../utils/settings/index.js';
 
 const logger = new Logger('Agent');
@@ -74,6 +79,12 @@ export interface AgentRunOptions {
   maxSteps: number;
   /** Sampling temperature (0–2). */
   temperature?: number;
+  /**
+   * Thinking depth. `off` keeps chain-of-thought disabled; otherwise the
+   * request asks for reasoning and the deltas surface via
+   * `onReasoningToken`.
+   */
+  thinkingEffort?: ThinkingEffort;
   /** Event callbacks. */
   callbacks?: AgentCallbacks;
   /** AbortSignal for cancellation. */
@@ -116,6 +127,7 @@ export class Agent {
       signal,
       maxSteps: rawMaxSteps,
       temperature: rawTemperature,
+      thinkingEffort = 'off',
     } = options;
 
     this.validateSettings(settings);
@@ -138,6 +150,12 @@ export class Agent {
         tools: this.tools,
       });
 
+      // Requests reasoning tokens when the user opted in.  Also explicitly
+      // disables DeepSeek's default-on thinking when effort is 'off' —
+      // omitting the field would leave it enabled.
+      const providerOptions = buildThinkingProviderOptions(settings, thinkingEffort);
+      logger.info(`Thinking mode: ${thinkingEffort}`);
+
       const result = streamText({
         model,
         system: systemPrompt?.trim() || undefined,
@@ -147,6 +165,7 @@ export class Agent {
         abortSignal: signal,
         maxRetries: 1,
         temperature,
+        providerOptions: providerOptions as any,
         onChunk: ({ chunk }) => {
           if (chunk.type === 'text-delta') {
             fullText += chunk.text;
@@ -250,7 +269,7 @@ export class Agent {
   // ── Internals ───────────────────────────────────────────
 
   private createModel(settings: BrowserSettings) {
-    const providerName = this.resolveProviderName(settings);
+    const providerName = resolveProviderName(settings);
     const provider = createOpenAICompatible({
       baseURL: settings.apiUrl.replace(/\/+$/, ''),
       apiKey: settings.apiKey,
@@ -297,20 +316,5 @@ export class Agent {
     } catch {
       return [...messages];
     }
-  }
-
-  private resolveProviderName(settings: BrowserSettings): string {
-    const model = settings.modelName.toLowerCase();
-    const url = settings.apiUrl.toLowerCase();
-    if (
-      model.includes('gemini')
-      || url.includes('generativelanguage.googleapis.com')
-      || url.includes('aiplatform.googleapis.com')
-      || url.includes('googleapis.com')
-      || url.includes('vertex')
-    ) {
-      return 'google';
-    }
-    return 'openaiCompatible';
   }
 }

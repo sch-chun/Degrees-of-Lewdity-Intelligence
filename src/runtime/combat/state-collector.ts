@@ -10,6 +10,7 @@
 import { Logger } from '../../utils/logger.js';
 import { safeRead, getV, getC, getSetup, getTime, getWeather, resolveLoveAlias } from '../access.js';
 import { getAllStatKeys } from '../semantics/player-stats.js';
+import { collectPlayerCycle } from '../semantics/cycle.js';
 import type {
   StateSnapshot,
   WorldSnapshot,
@@ -32,9 +33,12 @@ const CLOTHING_SLOTS = [
 ] as const;
 
 // Body-part "*use" variables to snapshot.
+// `bottomuse` (buttocks contact) and `neckuse` (throat/neck hold) were
+// previously missing even though the game treats them as first-class
+// body-part occupations.
 const BODY_USE_KEYS = [
   'mouthuse', 'penisuse', 'vaginause', 'anususe',
-  'chestuse', 'thighuse', 'feetuse',
+  'chestuse', 'thighuse', 'feetuse', 'bottomuse', 'neckuse',
 ] as const;
 
 // Body-part "*state" variables to snapshot.
@@ -42,6 +46,38 @@ const BODY_STATE_KEYS = [
   'mouthstate', 'penisstate', 'vaginastate', 'anusstate',
   'cheststate', 'feetstate',
 ] as const;
+
+// Extra body status flags that do not fit bodyUse/bodyState.
+//   head                       → "grappled" / "bound" (head restraint)
+//   front / back / chest       → "covered" (swarm covering)
+//   leftnipple / rightnipple   → "tentaclesuck" etc.
+//   leftarmstate / rightarmstate → grip state during tentacle/swarm struggle
+//   leftboundcarry / rightboundcarry → 1 when arm is bound while carried
+//   *struggle                  → 1 after a failed clothing-struggle roll
+const BODY_STATUS_KEYS = [
+  'head', 'front', 'back', 'chest',
+  'leftnipple', 'rightnipple',
+  'leftarmstate', 'rightarmstate',
+  'leftboundcarry', 'rightboundcarry',
+  'upperstruggle', 'lowerstruggle', 'underlowerstruggle',
+] as const;
+
+// Bruise counters (only non-zero entries are retained).
+const BRUISE_KEYS = [
+  'facebruise', 'chestbruise', 'tummybruise', 'vaginabruise', 'penisbruise',
+  'anusbruise', 'bottombruise', 'thighbruise', 'leftarmbruise',
+  'rightarmbruise', 'neckbruise',
+] as const;
+
+// Clothing-layer wetness variables: slot → [wetAmount, wetStage].
+const CLOTHING_WET_KEYS: Partial<Record<string, readonly [string, string]>> = {
+  over_upper: ['overupperwet', 'overupperwetstage'],
+  over_lower: ['overlowerwet', 'overlowerwetstage'],
+  upper: ['upperwet', 'upperwetstage'],
+  lower: ['lowerwet', 'lowerwetstage'],
+  under_upper: ['underupperwet', 'underupperwetstage'],
+  under_lower: ['underlowerwet', 'underlowerwetstage'],
+};
 
 // Virginity sub-keys on `$player.virginity`.
 const VIRGINITY_KEYS = [
@@ -56,16 +92,40 @@ const BODY_LIQUID_PARTS = [
 /** Max NPC slots in DoL combat (0–5). */
 const MAX_NPC_SLOTS = 6;
 
+/** Options for {@link collectStateSnapshot}. */
+export interface CollectSnapshotOptions {
+  /**
+   * Previous combat-turn snapshot used to collect the closing ("finale")
+   * passage after `<<endcombat>>` ran.
+   *
+   * DoL clears `$combat`, `$NPCList`, `$enemytype`, `$enemyno`, ... before
+   * `:passageend` of the closing passage (`Molestation Ejaculation`, `Xxx
+   * Finish`), yet that passage is exactly where `<<ejaculation>>` happened:
+   * player body liquids / stats / clothing are post-climax live state, while
+   * NPC list and combat identity are inherited from the last active turn.
+   *
+   * Passing this option also allows collection while `$combat !== 1`.
+   */
+  postCombatFrom?: StateSnapshot | null;
+  /**
+   * Allow collecting a snapshot outside combat (scene narration mode).
+   * Combat fields are filled with their neutral/default values.
+   */
+  allowNonCombat?: boolean;
+}
+
 /**
  * Collect a full State Snapshot from the live game state.
  *
  * @param anchorState  Entity Anchor tracking — mutated to update
  *                     initial/prev names and alias hints.
  * @param turnIndex    Current (mod-tracked) turn number.
+ * @param options      Optional post-combat collection settings.
  */
 export function collectStateSnapshot(
   anchorState: EntityAnchorState,
   turnIndex: number,
+  options: CollectSnapshotOptions = {},
 ): StateSnapshot | null {
   const V = getV();
   if (!V) {
@@ -73,20 +133,44 @@ export function collectStateSnapshot(
     return null;
   }
 
-  // Only collect when combat is active.
-  if (safeRead(() => V.combat, 0) !== 1) {
+  const postCombatFrom = options.postCombatFrom ?? null;
+  const combatActive = safeRead(() => V.combat, 0) === 1;
+
+  // Only collect when combat is active — unless we are collecting the
+  // closing passage's post-combat state or scene narration requested an
+  // out-of-combat snapshot.
+  if (!combatActive && !postCombatFrom && !options.allowNonCombat) {
     logger.info('Not in combat — skipping snapshot');
     return null;
   }
 
   const world = collectWorld(V);
   const player = collectPlayer(V);
-  const combat = collectCombat(V, turnIndex);
-  const npcs = collectNpcs(V, anchorState);
+
+  let combat: CombatSnapshot;
+  let npcs: NpcSnapshot[];
+  if (postCombatFrom) {
+    npcs = postCombatFrom.npcs;
+    combat = {
+      ...postCombatFrom.combat,
+      turnIndex,
+      finale: true,
+      finaleClimax: null,
+      finish: false,
+      midOrgasm: false,
+      // $enemyarousal / $enemyarousalmax survive endcombat — prefer live values.
+      enemyArousal: optionalNumber(safeRead(() => V.enemyarousal, null)) ?? postCombatFrom.combat.enemyArousal,
+      enemyArousalMax: optionalNumber(safeRead(() => V.enemyarousalmax, null)) ?? postCombatFrom.combat.enemyArousalMax,
+    };
+  } else {
+    combat = collectCombat(V, turnIndex);
+    npcs = collectNpcs(V, anchorState);
+  }
+
   const clothing = collectClothing(V);
   const stats = collectStats(V);
 
-  logger.info(`Snapshot collected — turn ${turnIndex}, ${npcs.length} NPC(s)`);
+  logger.info(`Snapshot collected — turn ${turnIndex}, ${npcs.length} NPC(s)${combat.finale ? ' (finale)' : ''}`);
 
   return { world, player, npcs, combat, clothing, stats };
 }
@@ -110,7 +194,20 @@ function collectWorld(V: Record<string, any>): WorldSnapshot {
 
 // ── Player ─────────────────────────────────────────────────
 
+/** Read a numeric value, returning null when the variable is absent/non-numeric. */
+function optionalNumber(value: any): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/** Coerce a value to a finite number, falling back when invalid. */
+function finiteNumber(value: any, fallback: number): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 function collectPlayer(V: Record<string, any>): PlayerSnapshot {
+  const P: Record<string, any> = safeRead(() => V.player ?? {}, {});
+
   // Body use map
   const bodyUse: Record<string, string | number> = {};
   for (const key of BODY_USE_KEYS) {
@@ -126,6 +223,19 @@ function collectPlayer(V: Record<string, any>): PlayerSnapshot {
   const bodyState: Record<string, string | number> = {};
   for (const key of BODY_STATE_KEYS) {
     bodyState[key] = safeRead(() => V[key], 0);
+  }
+
+  // Extra body status flags
+  const bodyStatus: Record<string, string | number> = {};
+  for (const key of BODY_STATUS_KEYS) {
+    bodyStatus[key] = safeRead(() => V[key], 0);
+  }
+
+  // Bruises (only keep non-zero)
+  const bruises: Record<string, number> = {};
+  for (const key of BRUISE_KEYS) {
+    const amount = safeRead(() => finiteNumber(V[key], 0), 0);
+    if (amount > 0) bruises[key] = amount;
   }
 
   // Virginity map (true = still virgin)
@@ -153,6 +263,20 @@ function collectPlayer(V: Record<string, any>): PlayerSnapshot {
     }
   }
 
+  // Player anatomy / stable physical traits
+  const anatomy = {
+    sex: String(safeRead(() => P.sex, 'unknown') || 'unknown'),
+    genderBody: String(safeRead(() => P.gender_body, 'unknown') || 'unknown'),
+    hasPenis: safeRead(() => P.penisExist === true, false),
+    hasVagina: safeRead(() => P.vaginaExist === true, false),
+    hasBalls: safeRead(() => P.ballsExist === true, false),
+    penisSize: safeRead(() => finiteNumber(P.penissize ?? V.penissize, 0), 0),
+    breastSize: safeRead(() => finiteNumber(P.breastsize ?? V.breastsize, 0), 0),
+    bottomSize: safeRead(() => finiteNumber(P.bottomsize ?? V.bottomsize, 0), 0),
+    ballsSize: safeRead(() => finiteNumber(P.ballssize ?? V.ballssize, 0), 0),
+    condom: safeRead(() => !!P.condom, false),
+  };
+
   return {
     gender: safeRead(() => V.player?.gender, 'unknown'),
     arousal: safeRead(() => V.arousal, 0),
@@ -166,10 +290,28 @@ function collectPlayer(V: Record<string, any>): PlayerSnapshot {
     control: safeRead(() => V.control, 1000),
     controlMax: safeRead(() => V.controlmax, 1000),
     submissive: safeRead(() => V.submissive, 1000),
+    willpower: safeRead(() => V.willpower, 0),
+    willpowerMax: safeRead(() => V.willpowermax, 1000),
+    physique: safeRead(() => V.physique, 0),
+    physiqueMax: safeRead(() => V.physiquemax, 20000),
     orgasmCount: safeRead(() => V.orgasmcount, 0),
     bodyUse,
     bodyState,
+    bodyStatus,
+    bruises,
+    wetness: {
+      vagina: optionalNumber(safeRead(() => V.vaginaWetness, null)),
+      penis: optionalNumber(safeRead(() => V.penisWetness, null)),
+      anus: optionalNumber(safeRead(() => V.anusWetness, null)),
+    },
+    penetrationPain: {
+      vaginal: safeRead(() => V.vaginalPain, 0),
+      anal: safeRead(() => V.analPain, 0),
+      penis: safeRead(() => V.penisPain, 0),
+    },
     virginity,
+    anatomy,
+    cycle: collectPlayerCycle(V),
     bodyLiquid,
     effects: {
       dissociation: safeRead(() => V.dissociation, 0),
@@ -177,6 +319,9 @@ function collectPlayer(V: Record<string, any>): PlayerSnapshot {
       possessed: safeRead(() => V.possessed, false),
       drunk: safeRead(() => V.drunk, 0),
       drugged: safeRead(() => V.drugged, 0),
+      hypnotised: safeRead(() => V.hypnotised, 0),
+      medicated: safeRead(() => V.medicated, 0),
+      hallucinogen: safeRead(() => V.hallucinogen, 0),
       orgasmCooldown: safeRead(() => V.orgasmdown, 0),
       panicViolence: safeRead(() => V.panicviolence, 0),
       panicParalysis: safeRead(() => V.panicparalysis, 0),
@@ -187,6 +332,11 @@ function collectPlayer(V: Record<string, any>): PlayerSnapshot {
 // ── Combat meta ────────────────────────────────────────────
 
 function collectCombat(V: Record<string, any>, turnIndex: number): CombatSnapshot {
+  const tentacles = safeRead(() => V.tentacles, null);
+  const tentacleActive = safeRead(() => finiteNumber(tentacles?.active, 0), 0);
+  const tentacleMax = safeRead(() => finiteNumber(tentacles?.max, 0), 0);
+  const voreCreatureRaw = safeRead(() => V.vorecreature, 0);
+
   return {
     turnIndex,
     position: safeRead(() => V.position, 'unknown'),
@@ -200,6 +350,36 @@ function collectCombat(V: Record<string, any>, turnIndex: number): CombatSnapsho
     enemyAnger: safeRead(() => V.enemyanger, 0),
     enemyAngerMax: safeRead(() => V.enemyangermax, 0),
     enemyTrust: safeRead(() => V.enemytrust, 0),
+    enemyStrength: safeRead(() => V.enemystrength, 0),
+    enemyWounded: safeRead(() => V.enemywounded, 0),
+    enemyEjaculated: safeRead(() => V.enemyejaculated, 0),
+    combatType: String(safeRead(() => V.combattype, '') || ''),
+    combatGoal: String(safeRead(() => V.combatgoal, '') || ''),
+    monster: safeRead(() => V.monster === 1 || V.monster === true, false),
+    npcSub: safeRead(() => !!V.npcSub, false),
+    activeEnemy: safeRead(() => V.active_enemy, 0),
+    gloryhole: safeRead(() => !!V.gloryhole, false),
+    wallType: String(safeRead(() => V.walltype, '') || ''),
+    finish: safeRead(() => !!V.finish, false),
+    finale: false,
+    finaleClimax: null,
+    midOrgasm: safeRead(() => V.ejaculatingMid === true, false),
+    audience: safeRead(() => finiteNumber(V.audience, 0), 0),
+    audienceArousal: safeRead(() => finiteNumber(V.audiencearousal, 0), 0),
+    audienceExcitement: safeRead(() => finiteNumber(V.audienceexcitement, 0), 0),
+    underwater: safeRead(() => !!V.underwater, false),
+    oxygen: safeRead(() => finiteNumber(V.oxygen, 0), 0),
+    oxygenMax: safeRead(() => finiteNumber(V.oxygenmax, 0), 0),
+    suffocating: safeRead(() => !!V.suffocating, false),
+    tentacleActive,
+    tentacleMax,
+    voreStage: safeRead(() => finiteNumber(V.vorestage, 0), 0),
+    voreCreature: typeof voreCreatureRaw === 'number' || typeof voreCreatureRaw === 'string'
+      ? voreCreatureRaw
+      : 0,
+    voreStrength: safeRead(() => finiteNumber(V.vorestrength, 0), 0),
+    voreStruggle: safeRead(() => finiteNumber(V.vorestruggle, 0), 0),
+    swallowed: safeRead(() => !!V.swallowed, false),
   };
 }
 
@@ -212,13 +392,23 @@ function collectNpcs(
   const npcList: any[] = safeRead(() => V.NPCList, []);
   const result: NpcSnapshot[] = [];
 
-  for (let slot = 0; slot < Math.min(npcList.length, MAX_NPC_SLOTS); slot++) {
+  const limit = Math.min(npcList.length, MAX_NPC_SLOTS);
+  const activeSlots: number[] = [];
+  for (let slot = 0; slot < limit; slot++) {
     const npc = npcList[slot];
     if (!npc) continue;
+    if (safeRead(() => npc.active, null) === 'active') activeSlots.push(slot);
+  }
 
-    const isActive = safeRead(() => npc.active, null) === 'active';
-    if (!isActive) continue;
+  // DoL only tracks health/arousal/anger/trust pools at the combat level
+  // (`$enemyhealth`, `$enemyarousal`, `$enemyanger`, `$enemytrust`).  When a
+  // single NPC is active those pools belong to that NPC, so expose them on
+  // the NPC entry too.  With multiple enemies the per-slot `enemy*N` vars only
+  // exist for some beast setups and go stale — keep their raw value if any.
+  const singleActiveSlot = activeSlots.length === 1 ? activeSlots[0] : -1;
 
+  for (const slot of activeSlots) {
+    const npc = npcList[slot];
     const displayName = computeDisplayName(V, npc, slot);
 
     // ── Entity Anchor tracking ──
@@ -245,6 +435,18 @@ function collectNpcs(
     // ── Named NPC relationship context (§3.2.3) ──
     const namedNpcContext = collectNamedNpcContext(V, slot);
 
+    const perSlotArousal = safeRead(() => V[`enemyarousal${slot + 1}`], undefined);
+    const arousal = slot === singleActiveSlot
+      ? safeRead(() => V.enemyarousal, 0)
+      : (typeof perSlotArousal === 'number' ? perSlotArousal : 0);
+
+    const perSlotTrust = safeRead(() => V[`enemytrust${slot + 1}`], undefined);
+    const trust = slot === singleActiveSlot
+      ? safeRead(() => V.enemytrust, safeRead(() => npc.trust, 0))
+      : (typeof perSlotTrust === 'number'
+          ? perSlotTrust
+          : safeRead(() => npc.trust, 0));
+
     result.push({
       npcSlot: slot,
       displayNameCurrent: displayName,
@@ -259,6 +461,9 @@ function collectNpcs(
         pronoun: safeRead(() => npc.pronoun, 'n'),
         gender: safeRead(() => npc.gender, 'unknown'),
         type: safeRead(() => npc.type, 'human'),
+        monster: safeRead(() => npc.monster === 'monster', false),
+        teen: safeRead(() => npc.teen === 1, false),
+        strapon: safeRead(() => !!npc.strapon, false),
       },
       body: {
         lefthand: safeRead(() => npc.lefthand, 0),
@@ -270,24 +475,63 @@ function collectNpcs(
       },
       health: safeRead(() => npc.health, 0),
       healthMax: safeRead(() => npc.healthmax, 0),
-      arousal: safeRead(
-        () => V[`enemyarousal${slot + 1}`],
-        0,
-      ),
-      trust: safeRead(
-        () => V[`enemytrust${slot + 1}`] ?? npc.trust,
-        0,
-      ),
+      arousal,
+      trust,
       stance: safeRead(() => npc.stance, ''),
       insecurity: safeRead(() => npc.insecurity, ''),
       penisSize: safeRead(() => npc.penissize, 0),
       active: true,
+      state: String(safeRead(() => npc.state, '') || ''),
+      distance: optionalNumber(safeRead(() => npc.distance, null)),
+      chastity: collectNpcChastity(npc),
+      condom: collectNpcCondom(npc),
+      orgasms: safeRead(() => finiteNumber(npc.orgasms, 0), 0),
+      maxOrgasms: optionalNumber(safeRead(() => npc.maxOrgasms, null)),
+      clothes: collectNpcClothes(npc),
       virginity: collectNpcVirginity(npc),
       namedNpcContext,
     });
   }
 
   return result;
+}
+
+/** Collect an NPC's worn clothing per slot (naked / missing slots omitted). */
+function collectNpcClothes(
+  npc: Record<string, any>,
+): { slot: string; name: string; integrity: number }[] {
+  const raw = safeRead(() => npc.clothes, null);
+  if (!raw || typeof raw !== 'object') return [];
+  const result: { slot: string; name: string; integrity: number }[] = [];
+  for (const [slot, item] of Object.entries(raw as Record<string, any>)) {
+    if (slot === 'set' || !item || typeof item !== 'object') continue;
+    const name = safeRead(() => item.name, '');
+    if (!name || name === 'naked') continue;
+    const integrity = safeRead(() => finiteNumber(item.integrity, 0), 0);
+    result.push({ slot, name: String(name), integrity });
+  }
+  return result;
+}
+
+/** Collect non-empty chastity device entries for an NPC. */
+function collectNpcChastity(npc: Record<string, any>): Record<string, string> {
+  const result: Record<string, string> = {};
+  const raw = safeRead(() => npc.chastity, null);
+  if (!raw || typeof raw !== 'object') return result;
+  for (const [part, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === 'string' && value) result[part] = value;
+  }
+  return result;
+}
+
+/** Collect condom status for an NPC (null when the NPC has no condom record). */
+function collectNpcCondom(npc: Record<string, any>): { worn: boolean; willUse: boolean } | null {
+  const raw = safeRead(() => npc.condom, null);
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    worn: safeRead(() => (raw as any).worn === true, false),
+    willUse: safeRead(() => (raw as any).willUse === true, false),
+  };
 }
 
 /**
@@ -424,6 +668,10 @@ function collectClothing(V: Record<string, any>): ClothingSlotSnapshot[] {
       ? safeRead(() => clothingDataFn!(slot, item, 'integrity_max'), 100)
       : safeRead(() => item.integrity_max, 100);
 
+    const wetKeys = CLOTHING_WET_KEYS[slot];
+    const wet = wetKeys ? safeRead(() => finiteNumber(V[wetKeys[0]], 0), 0) : 0;
+    const wetStage = wetKeys ? safeRead(() => finiteNumber(V[wetKeys[1]], 0), 0) : 0;
+
     result.push({
       slot,
       name: safeRead(() => item.name, ''),
@@ -433,6 +681,8 @@ function collectClothing(V: Record<string, any>): ClothingSlotSnapshot[] {
       exposed: safeRead(() => item.exposed, 0),
       vaginaExposed: safeRead(() => item.vagina_exposed, 0),
       anusExposed: safeRead(() => item.anus_exposed, 0),
+      wet,
+      wetStage,
     });
   }
 

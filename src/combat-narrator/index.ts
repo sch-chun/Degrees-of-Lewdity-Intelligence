@@ -24,18 +24,24 @@ import type {
   TurnExtractionResult,
 } from '../runtime/combat/index.js';
 import type {
+  SessionLifecyclePhase,
   SessionLifecycleState,
   SessionLifecycleTransition,
 } from '../runtime/narrative/session-lifecycle.js';
-import { renderPrompt, DEFAULT_COMBAT_PROMPT_TEMPLATE } from './renderer.js';
-import type { PromptRenderContext, NarrativeEntry, PreCombatContext } from './renderer.js';
+import { renderPrompt, buildTurnUserMessage, DEFAULT_COMBAT_PROMPT_TEMPLATE } from './renderer.js';
+import type { PromptRenderContext, NarrativeEntry, PreCombatContext, PreCombatStep } from './renderer.js';
 import {
   insertNarrationBlock,
   renderNarrationSuccess,
   renderNarrationError,
   renderNarrationLoading,
   renderNarrationPaused,
+  renderNarrationReasoningDone,
+  NarrationStream,
 } from './display.js';
+import { CombatDebugStore } from './debug-log.js';
+import type { CombatDebugRecord } from './debug-log.js';
+import { CombatDebugWindow } from './debug-window.js';
 import type { Runtime } from '../runtime/index.js';
 
 // ── Passage text extraction & cleaning ────────────────────────────────
@@ -43,10 +49,22 @@ import type { Runtime } from '../runtime/index.js';
 /** Default character limit for cleaned passage text. */
 const DEFAULT_PASSAGE_TEXT_LIMIT = 500;
 
+/**
+ * Character limit for the closing ("finale") passage.
+ *
+ * The closing passage renders the full `<<ejaculation>>` text BEFORE the
+ * short aftermath lines, so the default tail-500-char window would cut the
+ * actual climax description off; keep a larger budget there.
+ */
+const FINALE_PASSAGE_TEXT_LIMIT = 1600;
+
 /** HTML tags whose entire subtree is removed when extracting narrative text. */
 const SKIP_TAGS = new Set([
   'A', 'BUTTON', 'SELECT', 'INPUT', 'TEXTAREA', 'LABEL',
 ]);
+
+/** Maximum recent pre-combat passages kept in the rolling buffer. */
+const MAX_PRECOMBAT_HISTORY_STEPS = 10;
 
 /**
  * Element IDs whose entire subtree is removed when extracting narrative text.
@@ -165,6 +183,26 @@ export class CombatNarrator {
 
   /** Mod-tracked turn counter (DoL has none built-in). */
   private _turnIndex = 0;
+  /**
+   * Turn index assigned to each SugarCube history moment.
+   *
+   * DoL's history navigation (cheat overlay "Backward" / "Forward", clicking
+   * a past moment) re-enters a passage through `Engine.goTo`, which re-fires
+   * `:passageend` for a passage that was already narrated.  A plain `+= 1`
+   * counter therefore hands the replayed passage a brand-new turn number, so
+   * the same fight reads T1 → T2 → T3 → T4 after two rewinds.
+   *
+   * Keying the counter on the moment **object** makes a passage keep its
+   * original number no matter how many times it is revisited, and makes
+   * redo land on the same number again.
+   */
+  private _turnByMoment = new WeakMap<object, number>();
+  /** Next index to hand out for a moment that has not been seen before. */
+  private _nextTurnIndex = 0;
+  /** History index occupied by each assigned turn (used to detect branching). */
+  private _indexByTurn = new Map<number, number>();
+  /** Highest history index seen this session — branch detection guard. */
+  private _maxActiveIndex = -1;
   /** Tracks active -> cooldown -> inactive combat session transitions. */
   private _lifecycleState: SessionLifecycleState = createSessionLifecycleState();
   /** Event extractor for mechanism event extraction (§3.3). */
@@ -173,14 +211,28 @@ export class CombatNarrator {
   private _pendingIntent: IntentSnapshot | null = null;
   /** Latest completed turn extraction (produced at `:passageend`). */
   private _latestTurnExtraction: TurnExtractionResult | null = null;
+  /**
+   * Extraction result per turn index.
+   *
+   * Rewinding replays a passage, and the extractor diffs against the previous
+   * snapshot — which after a rewind is the *abandoned* future.  Reusing the
+   * original extraction keeps the prompt's state/events/delta identical to
+   * what that turn really produced.
+   */
+  private _extractionByTurn = new Map<number, TurnExtractionResult>();
   /** Whether lifecycle hooks are already bound. */
   private _hooksBound = false;
   /** AbortController for the in-flight LLM generation (if any). */
   private _generationAbort: AbortController | null = null;
   /** Per-session flag: when false, skip generation for subsequent turns. */
   private _sessionAutoGenerate = true;
-  /** Turn index of the last successfully recorded narrative output (-1 = none). */
-  private _lastRecordedTurnIndex = -1;
+
+  // ── Debug window (raw contexts & per-turn I/O) ─────────────
+
+  /** In-memory debug records populated while the debug window is enabled. */
+  private readonly _debugStore = new CombatDebugStore();
+  /** Floating debug window controller (mounted only while enabled). */
+  private _debugWindow: CombatDebugWindow | null = null;
 
   // ── Narrative History (§3.2 / M4) ──────────────────────────
 
@@ -190,6 +242,8 @@ export class CombatNarrator {
   private _narrativeOutputs: NarrativeEntry[] = [];
   /** Pre-combat context captured once at combat session start. */
   private _preCombatContext: PreCombatContext | null = null;
+  /** Rolling buffer of recent non-combat passages (oldest → newest). */
+  private _recentNonCombatSteps: PreCombatStep[] = [];
 
   // ── Outgoing passage stash (captured at :passagestart via DOM) ─────
   /** Passage name of the outgoing passage (stashed before new passage renders). */
@@ -209,12 +263,21 @@ export class CombatNarrator {
   /** Current mod-tracked turn index. */
   get currentTurnIndex(): number { return this._turnIndex; }
 
+  /** Debug record store (raw request contexts & per-turn outputs). */
+  get debugStore(): CombatDebugStore { return this._debugStore; }
+  /** Current combat lifecycle phase (used by scene narrator to avoid overlap). */
+  get lifecyclePhase(): SessionLifecyclePhase { return this._lifecycleState.phase; }
+
   /**
    * Record a successful AI narrative output for the given turn.
    * Called by M5 after generation succeeds and the text is rendered.
+   *
+   * `userMessage` is the rendered per-turn `user` message the narration
+   * responded to; it is stored so multi-turn history can replay exact
+   * `user` / `assistant` pairs.
    */
-  addNarrativeOutput(turnIndex: number, text: string): void {
-    this._narrativeOutputs.push({ turnIndex, text });
+  addNarrativeOutput(turnIndex: number, text: string, userMessage?: string): void {
+    this._narrativeOutputs.push({ turnIndex, text, userMessage });
     logger.debug(
       `Output added (turn=${turnIndex}, total=${this._narrativeOutputs.length})`,
     );
@@ -224,22 +287,50 @@ export class CombatNarrator {
    * Replace the most recent AI narrative output (used by regeneration).
    * If no outputs exist yet, falls back to appending.
    */
-  replaceLastNarrativeOutput(turnIndex: number, text: string): void {
+  replaceLastNarrativeOutput(turnIndex: number, text: string, userMessage?: string): void {
     if (this._narrativeOutputs.length > 0) {
-      this._narrativeOutputs[this._narrativeOutputs.length - 1] = { turnIndex, text };
+      this._narrativeOutputs[this._narrativeOutputs.length - 1] = { turnIndex, text, userMessage };
       logger.debug(`Output replaced (turn=${turnIndex})`);
     } else {
-      this.addNarrativeOutput(turnIndex, text);
+      this.addNarrativeOutput(turnIndex, text, userMessage);
     }
   }
 
   /**
-   * Get the most recent K AI outputs for `{{PreviousNarration}}`.
-   * Returns at most `windowK` entries (fewer if not enough history).
+   * Replace the recorded output for a specific turn, appending when absent.
+   *
+   * Regeneration after a rewind targets a turn that is not necessarily the
+   * last recorded one, so "replace the last" would clobber an unrelated turn
+   * or leave two records for the same turn.
    */
-  getPreviousOutputs(windowK: number): NarrativeEntry[] {
+  replaceNarrativeOutput(turnIndex: number, text: string, userMessage?: string): void {
+    const index = this._narrativeOutputs.findIndex(
+      (entry) => entry.turnIndex === turnIndex,
+    );
+    if (index === -1) {
+      this.addNarrativeOutput(turnIndex, text, userMessage);
+      return;
+    }
+    this._narrativeOutputs[index] = { turnIndex, text, userMessage };
+    logger.debug(`Output replaced in place (turn=${turnIndex})`);
+  }
+
+  /**
+   * Get the most recent K AI outputs for `{{PreviousNarration}}` and for the
+   * multi-turn chat history (K = number of recent user/assistant pairs).
+   * Returns at most `windowK` entries (fewer if not enough history).
+   *
+   * `upToTurnIndex` excludes entries from turns that lie *ahead* of the
+   * current one.  After a rewind those entries belong to an abandoned
+   * timeline; feeding them back as "previous narration" would leak future
+   * events into the prompt.
+   */
+  getPreviousOutputs(windowK: number, upToTurnIndex?: number): NarrativeEntry[] {
     if (windowK <= 0) return [];
-    return this._narrativeOutputs.slice(-windowK);
+    const pool = typeof upToTurnIndex === 'number'
+      ? this._narrativeOutputs.filter((entry) => entry.turnIndex < upToTurnIndex)
+      : this._narrativeOutputs;
+    return pool.slice(-windowK);
   }
 
   // ── Lifecycle ──────────────────────────────────────────────
@@ -250,6 +341,23 @@ export class CombatNarrator {
    */
   attach(): void {
     this._ensureHooksBound();
+    this.syncDebugWindow();
+  }
+
+  /**
+   * Mount / unmount the floating debug window to match config.
+   * When `enabled` is omitted, reads `combatDebugWindow` from save config.
+   */
+  syncDebugWindow(enabled?: boolean): void {
+    const on = typeof enabled === 'boolean'
+      ? enabled
+      : this._runtime.saveConfig.get().combatDebugWindow;
+    if (on) {
+      if (!this._debugWindow) this._debugWindow = new CombatDebugWindow(this._debugStore);
+      this._debugWindow.mount();
+    } else {
+      this._debugWindow?.unmount();
+    }
   }
 
   /**
@@ -282,10 +390,11 @@ export class CombatNarrator {
   }
 
   /**
-   * Debug helper: render the full prompt for the latest completed turn.
+   * Debug helper: render the full multi-turn chat (system prompt + history +
+   * current turn user message) for the latest completed turn.
    *
-   * Returns the prompt string with all macros replaced, or null if no
-   * extraction is available (not in combat or no completed turn).
+   * Returns a readable transcript string, or null if no extraction is
+   * available (not in combat or no completed turn).
    *
    * @param config SaveConfig for template and feature flags.
    */
@@ -296,22 +405,81 @@ export class CombatNarrator {
     }
 
     const ext = this._latestTurnExtraction;
-    const template = config.combatPromptTemplate || DEFAULT_COMBAT_PROMPT_TEMPLATE;
+    const { messages } = this._buildChatMessages(ext, '', config);
+
+    const parts = messages.map((m) => {
+      if (m.role === 'system') return `=== SYSTEM PROMPT ===\n${m.content}`;
+      if (m.role === 'assistant') return `=== ASSISTANT (recorded narrative) ===\n${m.content}`;
+      const header = /^\[Turn[^\]]*\]/.exec(m.content)?.[0] ?? '[USER]';
+      return `=== USER ${header} ===\n${m.content}`;
+    });
+    return parts.join('\n\n');
+  }
+
+  /**
+   * Build the render context for a turn (shared by prompt building and debug).
+   */
+  private _buildPromptRenderContext(
+    extraction: TurnExtractionResult,
+    originalText: string,
+    config: SaveConfig,
+  ): PromptRenderContext {
     const windowK = config.combatHistoryWindowTurns;
+    // The sliding window must exclude the current turn's own record: when
+    // regenerating, the model should not see the attempt it is being asked
+    // to redo.  `upToTurnIndex` also drops turns from an abandoned timeline
+    // after a rewind, which would otherwise leak future events.
+    const previousOutputs = this.getPreviousOutputs(windowK, extraction.turnIndex);
 
-    const ctx: PromptRenderContext = {
-      state: ext.state,
-      events: ext.events,
-      intent: ext.intent,
-      delta: ext.delta,
-      turnIndex: ext.turnIndex,
-      previousOutputs: this.getPreviousOutputs(windowK),
+    return {
+      state: extraction.state,
+      prevState: extraction.prevState ?? null,
+      events: extraction.events,
+      intent: extraction.intent,
+      delta: extraction.delta,
+      turnIndex: extraction.turnIndex,
+      previousOutputs,
       includeOriginalText: config.combatIncludeOriginalText,
-      originalText: '',  // M5 will provide actual original text
+      originalText,
       preCombatContext: this._preCombatContext,
+      infoToggles: config.combatInfoToggles,
     };
+  }
 
-    return renderPrompt(template, ctx);
+  /**
+   * Build the multi-turn chat request for a turn.
+   *
+   * Message layout:
+   *   system     — configured prompt template (default: static system prompt)
+   *   user/assistant pairs — recent recorded turns (exact userMessage + text)
+   *   user       — current turn: full state (turn 1) or incremental
+   *                `<turn_input>` + `<state_changes>` (later turns)
+   */
+  private _buildChatMessages(
+    extraction: TurnExtractionResult,
+    originalText: string,
+    config: SaveConfig,
+  ): { messages: ChatMessage[]; currentUserMessage: string } {
+    const ctx = this._buildPromptRenderContext(extraction, originalText, config);
+    const template = config.combatPromptTemplate || DEFAULT_COMBAT_PROMPT_TEMPLATE;
+    // `renderPrompt` keeps legacy custom templates (with {{macros}}) working;
+    // the default system prompt is static and passes through unchanged.
+    const systemPrompt = renderPrompt(template, ctx);
+    const currentUserMessage = buildTurnUserMessage(ctx);
+
+    const messages: ChatMessage[] = [
+      { role: 'system', content: systemPrompt },
+    ];
+    for (const entry of ctx.previousOutputs) {
+      // Only entries generated with a stored user message can be replayed as
+      // a faithful user/assistant pair.
+      if (!entry.userMessage) continue;
+      messages.push({ role: 'user', content: entry.userMessage });
+      messages.push({ role: 'assistant', content: entry.text });
+    }
+    messages.push({ role: 'user', content: currentUserMessage });
+
+    return { messages, currentUserMessage };
   }
 
   /** Generate a short unique combat session ID. */
@@ -327,24 +495,32 @@ export class CombatNarrator {
     this._anchorState.hintedSwitches.clear();
     // Turn tracking
     this._turnIndex = 0;
+    this._turnByMoment = new WeakMap();
+    this._nextTurnIndex = 0;
+    this._indexByTurn.clear();
+    this._maxActiveIndex = -1;
     this._pendingIntent = null;
     this._latestTurnExtraction = null;
+    this._extractionByTurn.clear();
     this._eventExtractor.reset();
     // Narrative History
     this._combatId = this._newCombatId();
     this._narrativeOutputs = [];
     const storedAuto = localStorage.getItem(LS_KEY_AUTO_GENERATE);
     this._sessionAutoGenerate = storedAuto === null ? true : storedAuto === '1';
-    this._lastRecordedTurnIndex = -1;
-    // Pre-combat context: use values stashed at the most recent :passagestart
-    // (when the old DOM was still present, before the combat passage rendered).
+    // Pre-combat context: snapshot the recent non-combat passage buffer
+// (captured on `:passageend` while out of combat) before clearing it for
+// the next combat session.
     this._preCombatContext = this._buildPreCombatContext();
+    this._recentNonCombatSteps = [];
     logger.debug(
       `New combat session — tracking state reset (combatId=${this._combatId})`,
     );
     if (this._preCombatContext) {
+      const steps = this._preCombatContext.steps ?? [];
       logger.info(
-        `Pre-combat context captured: passage="${this._preCombatContext.passageName}", ` +
+        `Pre-combat context captured: steps=${steps.length} ` +
+        `passages=[${steps.map((s) => s.passageName).join(', ')}], ` +
         `textLen=${this._preCombatContext.renderedText.length}`,
       );
     }
@@ -356,26 +532,86 @@ export class CombatNarrator {
     this._anchorState.prevNames.clear();
     this._anchorState.hintedSwitches.clear();
     this._turnIndex = 0;
+    this._turnByMoment = new WeakMap();
+    this._nextTurnIndex = 0;
+    this._indexByTurn.clear();
+    this._maxActiveIndex = -1;
     this._pendingIntent = null;
     this._latestTurnExtraction = null;
+    this._extractionByTurn.clear();
     this._eventExtractor.reset();
     this._combatId = '';
     this._narrativeOutputs = [];
     this._preCombatContext = null;
-    this._lastRecordedTurnIndex = -1;
   }
 
   /**
-   * Build PreCombatContext from the stashed outgoing passage data.
-   * The stash is populated every `:passagestart` before the new passage renders.
+   * Build PreCombatContext from the recent non-combat passage buffer.
+   * Returns the last N passages (oldest → newest) according to the
+   * `combatPreCombatSteps` setting; 0 disables pre-combat context.
+   * Falls back to the stashed outgoing passage when no buffer entries exist
+   * (e.g. combat triggered without a captured non-combat passage end).
    */
   private _buildPreCombatContext(): PreCombatContext | null {
-    const passageName = this._lastOutgoingPassageName;
-    const renderedText = this._lastOutgoingText;
+    const rawLimit = Number(this._runtime.saveConfig.get().combatPreCombatSteps);
+    const stepLimit = Number.isFinite(rawLimit)
+      ? Math.max(0, Math.min(MAX_PRECOMBAT_HISTORY_STEPS, Math.round(rawLimit)))
+      : 1;
+    if (stepLimit <= 0) return null;
 
-    if (!passageName && !renderedText) return null;
+    let steps: PreCombatStep[] = this._recentNonCombatSteps
+      .slice(-stepLimit)
+      .map((step) => ({ ...step }));
 
-    return { passageName, renderedText };
+    if (steps.length === 0 && (this._lastOutgoingPassageName || this._lastOutgoingText)) {
+      steps = [{
+        passageName: this._lastOutgoingPassageName,
+        renderedText: this._lastOutgoingText,
+      }];
+    }
+    if (steps.length === 0) return null;
+
+    const latest = steps[steps.length - 1];
+    return {
+      passageName: latest.passageName,
+      renderedText: latest.renderedText,
+      steps,
+    };
+  }
+
+  /**
+   * Capture the just-finished non-combat passage into the rolling
+   * pre-combat history buffer. Called from `:passageend` only while both the
+   * previous and current lifecycle phases are inactive (so combat turns,
+   * closing passages and cooldown passages are excluded).
+   */
+  private _capturePreCombatPassage(): void {
+    const V = (window as any).SugarCube?.State?.variables;
+    if (V?.combat === 1) return;
+
+    const passageName = V?.passage
+      ?? (window as any).SugarCube?.State?.passage
+      ?? '';
+    const passageEl = document.querySelector('#passages .passage');
+    const renderedText = passageEl
+      ? trimPassageText(extractNarrativeText(passageEl))
+      : '';
+
+    if (!passageName && !renderedText) return;
+
+    const last = this._recentNonCombatSteps[this._recentNonCombatSteps.length - 1];
+    if (last && last.passageName === passageName && last.renderedText === renderedText) {
+      // Replaying the same passage (rewind / redo) should not duplicate it.
+      return;
+    }
+
+    this._recentNonCombatSteps.push({ passageName, renderedText });
+    if (this._recentNonCombatSteps.length > MAX_PRECOMBAT_HISTORY_STEPS) {
+      this._recentNonCombatSteps.splice(
+        0,
+        this._recentNonCombatSteps.length - MAX_PRECOMBAT_HISTORY_STEPS,
+      );
+    }
   }
 
   /**
@@ -479,16 +715,153 @@ export class CombatNarrator {
   }
 
   /**
+   * Resolve the turn index for the passage currently on screen.
+   *
+   * The index is bound to the SugarCube history moment, so replaying a
+   * passage (rewind via `Engine.goTo`, or redo) yields the index it had the
+   * first time round instead of claiming a new turn.
+   *
+   * Falls back to a plain counter when no history is available (early boot,
+   * unit tests), which reproduces the previous behaviour exactly.
+   */
+  private _assignTurnIndex(): number {
+    const State = (window as any).SugarCube?.State;
+    const history = State?.history;
+    const activeIndex = State?.activeIndex;
+    const moment = Array.isArray(history) && typeof activeIndex === 'number'
+      ? history[activeIndex]
+      : null;
+
+    let turnIndex: number;
+
+    if (moment && typeof moment === 'object') {
+      const known = this._turnByMoment.get(moment);
+      if (known !== undefined) {
+        turnIndex = known;
+        logger.debug(
+          `Revisited moment → reusing turn ${turnIndex} (activeIndex=${activeIndex})`,
+        );
+      } else {
+        // A brand-new moment sitting below the deepest point this session has
+        // already reached means the player rewound and took a different
+        // branch.  SugarCube's `historyCreate` silently splices away the
+        // abandoned moments, so drop our records for them as well — otherwise
+        // those never-happened turns would be fed back as "previous
+        // narration".  Guarded on a genuine rewind so ordinary index drift
+        // (e.g. old moments expiring past `maxStates`) cannot trigger it.
+        if (typeof activeIndex === 'number' && activeIndex < this._maxActiveIndex) {
+          this._pruneAbandonedTimeline(activeIndex);
+        }
+        turnIndex = this._nextTurnIndex;
+        this._nextTurnIndex += 1;
+        this._turnByMoment.set(moment, turnIndex);
+      }
+    } else {
+      // No SugarCube history — degrade to the legacy monotonic counter.
+      turnIndex = this._nextTurnIndex;
+      this._nextTurnIndex += 1;
+    }
+
+    this._indexByTurn.set(
+      turnIndex,
+      typeof activeIndex === 'number' ? activeIndex : -1,
+    );
+    if (typeof activeIndex === 'number') {
+      this._maxActiveIndex = Math.max(this._maxActiveIndex, activeIndex);
+    }
+    this._turnIndex = turnIndex;
+    return turnIndex;
+  }
+
+  /**
+   * Drop records belonging to moments the player can no longer reach.
+   *
+   * @param activeIndex History index of the moment about to be recorded; any
+   *                    turn sitting at or after it belonged to the branch that
+   *                    `historyCreate` just discarded.
+   */
+  private _pruneAbandonedTimeline(activeIndex: number): void {
+    const abandoned: number[] = [];
+    for (const [turnIndex, historyIndex] of this._indexByTurn) {
+      if (historyIndex >= activeIndex) abandoned.push(turnIndex);
+    }
+    if (abandoned.length === 0) return;
+
+    const drop = new Set(abandoned);
+    for (const turnIndex of abandoned) {
+      this._indexByTurn.delete(turnIndex);
+      this._extractionByTurn.delete(turnIndex);
+    }
+    this._narrativeOutputs = this._narrativeOutputs.filter(
+      (entry) => !drop.has(entry.turnIndex),
+    );
+    logger.info(
+      `Branch switch — discarded ${abandoned.length} abandoned turn(s) ` +
+      `(turns ${abandoned.join(', ')})`,
+    );
+  }
+
+  /**
    * Passage end handler: compute delta, normalize events, and trigger generation.
    */
   private _onPassageEnd(): void {
+    // Capture the previous lifecycle phase before syncing: this lets us
+    // distinguish a normal non-combat passage from a combat closing passage
+    // that transitions from cooldown → inactive during cleanup.
+    const phaseBeforeEnd = this._lifecycleState.phase;
     const lifecycle = this._syncCombatSessionState();
+    if (phaseBeforeEnd === 'inactive' && lifecycle.phase === 'inactive') {
+      this._capturePreCombatPassage();
+    }
     if (lifecycle.phase === 'cooldown') {
       this._pendingIntent = null;
-      if (this._latestTurnExtraction) {
-        logger.info('Generating post-combat closing narration on cooldown passage');
-        void this._maybeGenerateNarration(this._latestTurnExtraction, 'ephemeral');
+
+      // ── Closing ("finale") passage ──
+      //
+      // DoL ends combat from a dedicated closing passage (e.g.
+      // `Molestation Ejaculation`, `Xxx Finish`) that runs `<<ejaculation>>`
+      // and then `<<endcombat>>` inside the same render, so `$combat` is
+      // already 0 when `:passageend` fires.  This passage is NOT a normal
+      // action turn, yet it is where the enemy climax/ejaculation and the
+      // post-combat state (body liquids, stats, arousal...) actually happen.
+      //
+      // Previously this branch re-used the PREVIOUS turn's extraction as an
+      // ephemeral block: same turn index, stale state/events (no ejaculation
+      // signal) and a PreviousNarration window that excluded the immediately
+      // preceding turn.  Now we build a real finale extraction from the
+      // post-combat live state (diffed from the last active turn) and give it
+      // its own turn index so it is recorded, replayable and sees the last
+      // turn's narration.
+      const prevExtraction = this._latestTurnExtraction;
+      if (!prevExtraction) {
+        logger.info('Combat ended without a tracked combat turn — skipping closing narration');
+        return;
       }
+
+      const turnIndex = this._assignTurnIndex();
+      const cachedFinale = this._extractionByTurn.get(turnIndex);
+      if (cachedFinale) {
+        logger.info(`finale turn=${turnIndex} revisited — reusing cached extraction`);
+        this._latestTurnExtraction = cachedFinale;
+        void this._maybeGenerateNarration(cachedFinale);
+        return;
+      }
+
+      const finale = this._eventExtractor.extractFinaleEvents(
+        this._anchorState,
+        turnIndex,
+        prevExtraction,
+      );
+      if (!finale) return;
+
+      this._latestTurnExtraction = finale;
+      this._extractionByTurn.set(finale.turnIndex, finale);
+
+      logger.info(
+        `finale turn=${finale.turnIndex} events=${finale.events.length} ` +
+        `climax=${finale.state.combat.finaleClimax}`,
+      );
+      void this._maybeGenerateNarration(finale);
       return;
     }
 
@@ -497,9 +870,25 @@ export class CombatNarrator {
       return;
     }
 
+    const turnIndex = this._assignTurnIndex();
+
+    // Replayed passage (rewind/redo): reuse the extraction this turn produced
+    // the first time. Re-diffing here would compare against the abandoned
+    // future and yield events that never happened on the current timeline.
+    const cachedExtraction = this._extractionByTurn.get(turnIndex);
+    if (cachedExtraction) {
+      logger.info(`turn=${turnIndex} revisited — reusing cached extraction`);
+      this._pendingIntent = null;
+      this._latestTurnExtraction = cachedExtraction;
+      // Realign the diff baseline so the *next* turn diffs from here.
+      this._eventExtractor.seedPrevState(cachedExtraction.state);
+      void this._maybeGenerateNarration(cachedExtraction);
+      return;
+    }
+
     const result = this._eventExtractor.extractTurnEvents(
       this._anchorState,
-      this._turnIndex,
+      turnIndex,
       this._pendingIntent,
     );
     this._pendingIntent = null;
@@ -507,7 +896,7 @@ export class CombatNarrator {
     if (!result) return;
 
     this._latestTurnExtraction = result;
-    this._turnIndex += 1;
+    this._extractionByTurn.set(result.turnIndex, result);
 
     logger.info(
       `turn=${result.turnIndex} events=${result.events.length} intent=${result.intentSource}`,
@@ -556,7 +945,10 @@ export class CombatNarrator {
     // ── Collect original text (if enabled, before we insert our block) ──
     let originalText = '';
     if (config.combatIncludeOriginalText) {
-      originalText = this._collectOriginalText();
+      const isFinale = extraction.state.combat.finale === true;
+      originalText = this._collectOriginalText(
+        isFinale ? FINALE_PASSAGE_TEXT_LIMIT : DEFAULT_PASSAGE_TEXT_LIMIT,
+      );
     }
 
     // ── Insert loading block into DOM with regenerate callback ──
@@ -582,6 +974,25 @@ export class CombatNarrator {
       renderNarrationPaused(block);
       logger.debug('Auto-generate disabled for this session — block shown as paused');
       return;
+    }
+
+    // ── Rewind replay ──
+    // DoL's history navigation re-enters a passage we already narrated
+    // (`Engine.goTo` → `:passageend`).  `_assignTurnIndex` preserved the turn
+    // number, so finding a record here means "this turn already has a
+    // narration" — re-render it rather than paying for a second generation.
+    if (persistenceMode === 'record') {
+      const recorded = this._narrativeOutputs.find(
+        (entry) => entry.turnIndex === extraction.turnIndex,
+      );
+      if (recorded) {
+        renderNarrationSuccess(block, recorded.text);
+        logger.info(
+          `Replaying recorded narration for turn ${extraction.turnIndex} ` +
+          `(len=${recorded.text.length})`,
+        );
+        return;
+      }
     }
 
     // ── Run LLM generation on the block ──
@@ -627,58 +1038,93 @@ export class CombatNarrator {
     const settings = this._runtime.settings.get();
     const shouldPersist = persistenceMode === 'record';
 
-    // ── Build prompt ──
-    const template = config.combatPromptTemplate || DEFAULT_COMBAT_PROMPT_TEMPLATE;
-    const windowK = config.combatHistoryWindowTurns;
+    // ── Build multi-turn chat messages ──
+    // system = configured system prompt; history = recent user/assistant
+    // pairs; final user = current turn (full state on turn 1, incremental
+    // state_changes afterwards).
+    const { messages, currentUserMessage } = this._buildChatMessages(extraction, originalText, config);
 
-    // When regenerating a turn that already has a recorded output,
-    // exclude that output from the sliding window so the LLM doesn't
-    // see (and be influenced by) the unsatisfactory previous attempt.
-    const isCurrentTurnRecorded =
-      shouldPersist && this._lastRecordedTurnIndex === extraction.turnIndex;
-    const previousOutputs = isCurrentTurnRecorded
-      ? this._narrativeOutputs.slice(0, -1).slice(-windowK)
-      : this.getPreviousOutputs(windowK);
-
-    const ctx: PromptRenderContext = {
-      state: extraction.state,
-      events: extraction.events,
-      intent: extraction.intent,
-      delta: extraction.delta,
-      turnIndex: extraction.turnIndex,
-      previousOutputs,
-      includeOriginalText: config.combatIncludeOriginalText,
-      originalText,
-      preCombatContext: this._preCombatContext,
-    };
-
-    const prompt = renderPrompt(template, ctx);
+    // Record the complete raw request context for the debug window when enabled.
+    const debugRecord: CombatDebugRecord | null = config.combatDebugWindow
+      ? this._debugStore.begin({
+          mode: 'combat',
+          combatId: this._combatId,
+          turnIndex: extraction.turnIndex,
+          isRegenerate,
+          persistenceMode,
+          model: settings.modelName,
+          params: {
+            generationMode: config.combatGenerationMode,
+            historyWindowTurns: config.combatHistoryWindowTurns,
+            temperature: config.combatTemperature,
+            maxTokens: config.combatMaxTokens,
+            thinkingEffort: config.combatThinkingEffort,
+          },
+          messages: messages.map((m) => ({ role: m.role, content: m.content })),
+        })
+      : null;
 
     // ── Call LLM ──
     const abort = new AbortController();
     this._generationAbort = abort;
 
-    const messages: ChatMessage[] = [
-      { role: 'user', content: prompt },
-    ];
-
     const llmOptions: LLMGenerateOptions = {
       temperature: config.combatTemperature,
       maxTokens: config.combatMaxTokens,
+      // Always explicit, even when 'off': DeepSeek enables thinking by
+      // default, so omitting the field would silently slow every turn down.
+      thinkingEffort: config.combatThinkingEffort,
     };
+
+    let streamed = '';
+    let reasoning = '';
+    let rawText = '';
 
     try {
       logger.info(`${isRegenerate ? 'Regenerating' : 'Generating'} narration for turn ${extraction.turnIndex}...`);
 
-      const text = await this._runtime.llm.chat(
-        messages,
-        settings,
-        abort.signal,
-        llmOptions,
-      );
+      // Stream into the block so the first words land within a few hundred
+      // milliseconds instead of after the whole passage is generated.
+      //
+      // Post-processing is deliberately NOT applied per-token: the regex is
+      // written against the complete output and would mis-fire on arbitrary
+      // boundaries.  Streamed frames therefore show raw text; the final
+      // `renderNarrationSuccess` below commits the processed result.
+      const stream = new NarrationStream(block);
+      try {
+        rawText = await this._runtime.llm.chatStream(
+          messages,
+          settings,
+          {
+            onToken: (chunk) => {
+              streamed += chunk;
+              stream.update(streamed);
+            },
+            onReasoningToken: (chunk) => {
+              reasoning += chunk;
+              stream.updateReasoning(reasoning);
+            },
+          },
+          abort.signal,
+          llmOptions,
+        );
+      } finally {
+        stream.cancel();
+      }
 
       // Check if aborted while waiting
-      if (abort.signal.aborted) return;
+      if (abort.signal.aborted) {
+        this._debugStore.update(debugRecord, {
+          status: 'aborted',
+          finishedAt: Date.now(),
+          rawOutput: rawText || streamed,
+          reasoning,
+          errorMessage: 'Aborted',
+        });
+        return;
+      }
+
+      const text = rawText;
 
       if (text && text.trim()) {
         // Apply post-processing regex if configured.
@@ -689,19 +1135,34 @@ export class CombatNarrator {
           const msg = 'Invalid post-process regex config';
           renderNarrationError(block, t('combat.generation_failed'), msg);
           logger.warn(msg);
+          this._debugStore.update(debugRecord, {
+            status: 'postprocess_error',
+            finishedAt: Date.now(),
+            rawOutput: rawText,
+            reasoning,
+            errorMessage: msg,
+          });
           return;
         }
         if (shouldPersist) {
-          // Decide add vs replace: only replace if we already recorded an output
-          // for this exact turn (i.e. user clicked regenerate after a prior success).
-          if (this._lastRecordedTurnIndex === extraction.turnIndex) {
-            this.replaceLastNarrativeOutput(extraction.turnIndex, processed);
-          } else {
-            this.addNarrativeOutput(extraction.turnIndex, processed);
-            this._lastRecordedTurnIndex = extraction.turnIndex;
-          }
+          // Replace when this turn already has a record (regenerate, or a
+          // rewind followed by regenerate), otherwise append.
+          //
+          // Matching on the turn index rather than "the last entry" matters
+          // after a rewind: the target turn is no longer the most recent one,
+          // so replacing the tail would clobber an unrelated narration while
+          // appending would leave two records for the same turn.
+          this.replaceNarrativeOutput(extraction.turnIndex, processed, currentUserMessage);
         }
         renderNarrationSuccess(block, processed);
+        renderNarrationReasoningDone(block, reasoning.length);
+        this._debugStore.update(debugRecord, {
+          status: 'success',
+          finishedAt: Date.now(),
+          rawOutput: rawText,
+          reasoning,
+          processedOutput: processed,
+        });
         logger.info(
           `Narration ${isRegenerate ? 'regenerated' : 'generated'} ` +
           `(turn=${extraction.turnIndex}, len=${processed.length})`,
@@ -709,16 +1170,52 @@ export class CombatNarrator {
       } else {
         renderNarrationError(block, t('combat.generation_failed'), 'Empty response from LLM');
         logger.warn('LLM returned empty text for narration');
+        this._debugStore.update(debugRecord, {
+          status: 'empty',
+          finishedAt: Date.now(),
+          rawOutput: rawText,
+          reasoning,
+          errorMessage: 'Empty response from LLM',
+        });
       }
     } catch (err: unknown) {
+      // Aborted by a passage change or a regenerate click. Check the signal
+      // first: `chatStream` rethrows a classified LLMError (AbortError is
+      // mapped to TIMEOUT), so the DOMException check below rarely matches.
+      if (abort.signal.aborted) {
+        logger.debug('Narration generation aborted');
+        this._debugStore.update(debugRecord, {
+          status: 'aborted',
+          finishedAt: Date.now(),
+          rawOutput: rawText || streamed,
+          reasoning,
+          errorMessage: 'Aborted',
+        });
+        return;
+      }
       // AbortError is expected when passage changes mid-generation
       if (err instanceof DOMException && err.name === 'AbortError') {
         logger.debug('Narration generation aborted (passage changed)');
+        this._debugStore.update(debugRecord, {
+          status: 'aborted',
+          finishedAt: Date.now(),
+          rawOutput: rawText || streamed,
+          reasoning,
+          errorMessage: 'Aborted',
+        });
         return;
       }
       // Classify into structured LLMError
       const llmError = classifyError(err);
       logger.error('Narration generation failed:', llmError.type, llmError.message);
+      this._debugStore.update(debugRecord, {
+        status: 'error',
+        finishedAt: Date.now(),
+        rawOutput: rawText || streamed,
+        reasoning,
+        errorMessage: llmError.message,
+        errorDetail: llmError.detail ?? null,
+      });
       // Update block only if it's still in the DOM
       if (block.isConnected) {
         renderNarrationError(block, llmError.message, llmError.detail);
@@ -737,10 +1234,10 @@ export class CombatNarrator {
    * rendered current passage.  We use clone-and-strip to extract
    * narrative-only text, filtering out interactive controls and UI.
    */
-  private _collectOriginalText(): string {
+  private _collectOriginalText(maxLen: number = DEFAULT_PASSAGE_TEXT_LIMIT): string {
     const passageEl = document.querySelector('#passages .passage');
     if (!passageEl) return '';
-    return trimPassageText(extractNarrativeText(passageEl));
+    return trimPassageText(extractNarrativeText(passageEl), maxLen);
   }
 
   /**

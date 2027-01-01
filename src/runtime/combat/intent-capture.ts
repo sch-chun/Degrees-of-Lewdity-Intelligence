@@ -42,10 +42,51 @@ export function captureIntent(): IntentSnapshot | null {
     lefttarget: safeRead(() => V.lefttarget, 0),
     righttarget: safeRead(() => V.righttarget, 0),
     feettarget: safeRead(() => V.feettarget, 0),
+    penistarget: safeRead(() => V.penistarget, 0),
+    vaginatarget: safeRead(() => V.vaginatarget, 0),
+    anustarget: safeRead(() => V.anustarget, 0),
+    chesttarget: safeRead(() => V.chesttarget, 0),
+    thightarget: safeRead(() => V.thightarget, 0),
+    vaginadoubletarget: safeRead(() => V.vaginadoubletarget, 0),
+    anusdoubletarget: safeRead(() => V.anusdoubletarget, 0),
   };
 }
 
 /** Check whether an intent snapshot contains any non-zero action. */
 export function hasActiveIntent(intent: IntentSnapshot): boolean {
   return BODY_ACTION_KEYS.some(k => intent[k] !== 0);
+}
+
+/**
+ * An all-zero intent snapshot.
+ *
+ * Used for passages that cannot carry a player action — notably DoL's
+ * closing passage (`Molestation Ejaculation`, `Xxx Finish`), which is an
+ * epilogue rendered after `<<endcombat>>`, not an action-selection turn.
+ */
+export function emptyIntent(): IntentSnapshot {
+  return {
+    leftaction: 0,
+    rightaction: 0,
+    mouthaction: 0,
+    feetaction: 0,
+    penisaction: 0,
+    vaginaaction: 0,
+    anusaction: 0,
+    chestaction: 0,
+    thighaction: 0,
+    askAction: 0,
+    mockaction: 0,
+    mouthtarget: 0,
+    lefttarget: 0,
+    righttarget: 0,
+    feettarget: 0,
+    penistarget: 0,
+    vaginatarget: 0,
+    anustarget: 0,
+    chesttarget: 0,
+    thightarget: 0,
+    vaginadoubletarget: 0,
+    anusdoubletarget: 0,
+  };
 }

@@ -11,6 +11,11 @@ import { Logger } from '../utils/logger.js';
 import type { BrowserSettings } from '../utils/settings/index.js';
 import { t } from '../utils/i18n/index.js';
 import { safeFetch } from '../utils/safe-json.js';
+import {
+  buildThinkingProviderOptions,
+  resolveProviderName,
+  type ThinkingEffort,
+} from './provider-options.js';
 
 const logger = new Logger('LLM');
 
@@ -211,8 +216,18 @@ export interface ChatMessage {
 export interface LLMStreamCallbacks {
   /** Called for each text token as it arrives. */
   onToken?: (token: string) => void;
+  /**
+   * Called for each chain-of-thought token as it arrives.
+   *
+   * Only fires when the request actually asked for reasoning (see
+   * `LLMGenerateOptions.thinkingEffort`); providers that ignore the request
+   * simply never emit these deltas.
+   */
+  onReasoningToken?: (token: string) => void;
   /** Called once when the full response is available. */
   onComplete?: (fullText: string) => void;
+  /** Called once with the complete reasoning text, when any was produced. */
+  onReasoningComplete?: (fullReasoning: string) => void;
   /** Called if an error occurs during streaming. */
   onError?: (error: LLMError) => void;
 }
@@ -225,6 +240,15 @@ export interface LLMGenerateOptions {
   temperature?: number;
   /** Maximum output tokens. */
   maxTokens?: number;
+  /**
+   * Thinking depth to request. `off` keeps chain-of-thought disabled.
+   *
+   * While `off`, DeepSeek still needs an explicit `{"thinking":
+   * {"type":"disabled"}}` — see `buildThinkingProviderOptions` — because the
+   * API enables thinking by default.  Callers that enable reasoning receive
+   * the deltas via `LLMStreamCallbacks.onReasoningToken`.
+   */
+  thinkingEffort?: ThinkingEffort;
 }
 
 // ── LLM Client ──────────────────────────────────────────────
@@ -248,6 +272,10 @@ export class LLMClient {
 
     const model = this.createModel(settings);
     const modelMessages = this.toModelMessages(messages);
+    const providerOptions = buildThinkingProviderOptions(
+      settings,
+      options?.thinkingEffort ?? 'off',
+    );
 
     try {
       const result = streamText({
@@ -257,16 +285,37 @@ export class LLMClient {
         maxRetries: 1,
         temperature: options?.temperature,
         maxOutputTokens: options?.maxTokens,
+        providerOptions: providerOptions as any,
       });
 
+      // `fullStream` (not `textStream`) so chain-of-thought deltas are
+      // observable.  `textStream` only yields text, which would silently
+      // discard reasoning even when the request asked for it.
       let fullText = '';
-      for await (const chunk of result.textStream) {
-        fullText += chunk;
-        callbacks?.onToken?.(chunk);
+      let fullReasoning = '';
+      for await (const part of result.fullStream) {
+        if (part.type === 'text-delta') {
+          fullText += part.text;
+          callbacks?.onToken?.(part.text);
+        } else if (part.type === 'reasoning-delta') {
+          fullReasoning += part.text;
+          callbacks?.onReasoningToken?.(part.text);
+        } else if (part.type === 'error') {
+          // Errors surface as stream parts rather than throwing, so they must
+          // be re-thrown explicitly or a failed call would look like an empty
+          // successful response.
+          throw part.error;
+        }
       }
 
+      if (fullReasoning) {
+        callbacks?.onReasoningComplete?.(fullReasoning);
+      }
       callbacks?.onComplete?.(fullText);
-      logger.info('Stream complete', { length: fullText.length });
+      logger.info('Stream complete', {
+        length: fullText.length,
+        reasoningLength: fullReasoning.length,
+      });
       return fullText;
     } catch (err) {
       const llmError = classifyError(err);
@@ -290,6 +339,10 @@ export class LLMClient {
 
     const model = this.createModel(settings);
     const modelMessages = this.toModelMessages(messages);
+    const providerOptions = buildThinkingProviderOptions(
+      settings,
+      options?.thinkingEffort ?? 'off',
+    );
 
     try {
       const result = await generateText({
@@ -299,6 +352,7 @@ export class LLMClient {
         maxRetries: 1,
         temperature: options?.temperature,
         maxOutputTokens: options?.maxTokens,
+        providerOptions: providerOptions as any,
       });
 
       logger.info('Chat complete', { length: result.text.length });
@@ -314,7 +368,9 @@ export class LLMClient {
     const provider = createOpenAICompatible({
       baseURL: settings.apiUrl.replace(/\/+$/, ''),
       apiKey: settings.apiKey,
-      name: 'doli-llm',
+      // Must match the `providerOptions` key built by
+      // `buildThinkingProviderOptions`, hence the shared resolver.
+      name: resolveProviderName(settings),
       // Use safeFetch to avoid SugarCube's JSON.stringify contamination
       // which injects ["(revive:eval)", "undefined"] into request bodies.
       fetch: safeFetch as typeof globalThis.fetch,

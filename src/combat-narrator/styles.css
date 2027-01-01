@@ -45,6 +45,41 @@
   word-wrap: break-word;
 }
 
+/* ── Reasoning (chain of thought) ── */
+.doli-cn-reasoning {
+  margin-bottom: 0.5em;
+  padding: 0.4em 0.6em;
+  border-left: 2px solid var(--500);
+  background-color: var(--900);
+}
+
+.doli-cn-reasoning-title {
+  cursor: pointer;
+  user-select: none;
+  font-size: 0.8em;
+  font-weight: normal;
+  color: var(--300);
+  letter-spacing: 0.02em;
+}
+
+.doli-cn-reasoning-title:hover {
+  color: var(--gold);
+}
+
+.doli-cn-reasoning-text {
+  margin: 0.35em 0 0;
+  font-family: inherit;
+  font-size: 0.85em;
+  line-height: 1.55;
+  color: var(--300);
+  white-space: pre-wrap;
+  word-break: break-word;
+  /* Chain of thought can run to thousands of characters — keep it scrollable
+     instead of pushing the actual narration off-screen. */
+  max-height: 16em;
+  overflow-y: auto;
+}
+
 /* ── Loading state ── */
 .doli-cn-block--loading {
   border-color: var(--500);
@@ -53,6 +88,38 @@
 .doli-cn-block--loading .doli-cn-body {
   opacity: 0.6;
   font-style: italic;
+}
+
+/* ── Streaming state ── */
+.doli-cn-block--streaming {
+  border-color: var(--link);
+}
+
+/*
+ * Caret marks an in-flight stream, mirroring the "generating…" affordance
+ * without re-rendering the placeholder text between deltas.
+ */
+.doli-cn-block--streaming .doli-cn-body::after {
+  content: '';
+  display: inline-block;
+  width: 0.45em;
+  height: 1em;
+  margin-left: 0.15em;
+  vertical-align: text-bottom;
+  background: var(--link);
+  animation: doli-cn-caret 1s steps(1, end) infinite;
+}
+
+@keyframes doli-cn-caret {
+  0%, 50% { opacity: 1; }
+  50.01%, 100% { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .doli-cn-block--streaming .doli-cn-body::after {
+    animation: none;
+    opacity: 0.65;
+  }
 }
 
 /* ── Error state ── */
@@ -157,4 +224,301 @@
 
 .doli-cn-block--collapsed .doli-cn-body {
   display: none;
+}
+
+/* ── Debug window ────────────────────────────────────────────────────── */
+
+.doli-cndbg-fab {
+  position: fixed;
+  right: 20px;
+  bottom: 74px;
+  height: 30px;
+  padding: 0 0.65em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--gold);
+  border-radius: 2px;
+  background: var(--900);
+  color: var(--gold);
+  font-size: 12px;
+  font-weight: bold;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  z-index: 99992;
+  user-select: none;
+  box-shadow: none;
+}
+
+.doli-cndbg-fab:hover {
+  border-color: var(--link);
+  color: var(--000);
+}
+
+.doli-cndbg-panel {
+  position: fixed;
+  top: 0;
+  right: 0;
+  width: min(820px, 100vw);
+  height: 100vh;
+  background: var(--900);
+  color: var(--000);
+  border-left: 1px solid var(--700);
+  display: flex;
+  flex-direction: column;
+  z-index: 99993;
+  font-family: inherit;
+  font-size: 13px;
+  overflow: hidden;
+}
+
+.doli-cndbg-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75em;
+  padding: 0.65em 0.85em;
+  border-bottom: 1px solid var(--700);
+  background: var(--900);
+  flex-shrink: 0;
+}
+
+.doli-cndbg-header-titles {
+  min-width: 0;
+}
+
+.doli-cndbg-title {
+  color: var(--gold);
+  font-weight: bold;
+  font-size: 1em;
+  letter-spacing: 0.02em;
+}
+
+.doli-cndbg-subtitle {
+  margin-top: 0.15em;
+  color: var(--300);
+  font-size: 0.8em;
+}
+
+.doli-cndbg-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4em;
+  flex-shrink: 0;
+}
+
+.doli-cndbg-btn {
+  cursor: pointer;
+  background: none;
+  border: 1px solid var(--500);
+  border-radius: 2px;
+  color: var(--300);
+  font-size: 0.8em;
+  padding: 0.2em 0.55em;
+  line-height: 1.3;
+}
+
+.doli-cndbg-btn:hover {
+  color: var(--000);
+  border-color: var(--link);
+}
+
+.doli-cndbg-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.doli-cndbg-sidebar {
+  width: 235px;
+  min-width: 190px;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--700);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.doli-cndbg-sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.45em 0.6em;
+  border-bottom: 1px solid var(--700);
+  color: var(--gold);
+  font-size: 0.82em;
+  font-weight: bold;
+  flex-shrink: 0;
+}
+
+.doli-cndbg-count {
+  color: var(--300);
+  font-weight: normal;
+}
+
+.doli-cndbg-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0.35em;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25em;
+}
+
+.doli-cndbg-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  color: var(--300);
+  font-size: 0.8em;
+  line-height: 1.4;
+  padding: 0.35em 0.45em;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.doli-cndbg-item:hover {
+  color: var(--000);
+  border-color: var(--500);
+}
+
+.doli-cndbg-item--active {
+  color: var(--000);
+  border-color: var(--link);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.doli-cndbg-item[data-status="error"],
+.doli-cndbg-item[data-status="postprocess_error"] {
+  color: var(--danger);
+}
+
+.doli-cndbg-item[data-status="success"] {
+  color: var(--green);
+}
+
+.doli-cndbg-item[data-status="aborted"],
+.doli-cndbg-item[data-status="empty"] {
+  color: var(--yellow);
+}
+
+.doli-cndbg-detail {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 0.75em 0.85em;
+}
+
+.doli-cndbg-meta {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.25em 0.75em;
+  margin-bottom: 0.85em;
+  padding: 0.5em 0.6em;
+  border: 1px solid var(--700);
+  border-radius: 2px;
+  font-size: 0.8em;
+}
+
+.doli-cndbg-meta-label {
+  color: var(--300);
+  white-space: nowrap;
+}
+
+.doli-cndbg-meta-value {
+  color: var(--000);
+  word-break: break-word;
+}
+
+.doli-cndbg-status-success { color: var(--green); }
+.doli-cndbg-status-error,
+.doli-cndbg-status-postprocess_error { color: var(--danger); }
+.doli-cndbg-status-aborted,
+.doli-cndbg-status-empty { color: var(--yellow); }
+.doli-cndbg-status-streaming { color: var(--link); }
+
+.doli-cndbg-section {
+  margin-bottom: 0.9em;
+}
+
+.doli-cndbg-section-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5em;
+  margin-bottom: 0.3em;
+  padding-bottom: 0.15em;
+  border-bottom: 1px solid var(--700);
+  color: var(--gold);
+  font-weight: bold;
+  font-size: 0.85em;
+}
+
+.doli-cndbg-section-count {
+  color: var(--300);
+  font-weight: normal;
+  font-size: 0.9em;
+}
+
+.doli-cndbg-section--error .doli-cndbg-section-title {
+  color: var(--danger);
+}
+
+.doli-cndbg-msg {
+  margin-bottom: 0.55em;
+}
+
+.doli-cndbg-msg-role {
+  margin-bottom: 0.15em;
+  color: var(--300);
+  font-size: 0.78em;
+  letter-spacing: 0.01em;
+}
+
+.doli-cndbg-msg--system .doli-cndbg-msg-role { color: var(--gold); }
+.doli-cndbg-msg--user .doli-cndbg-msg-role { color: var(--link); }
+.doli-cndbg-msg--assistant .doli-cndbg-msg-role { color: var(--green); }
+
+.doli-cndbg-pre {
+  margin: 0;
+  padding: 0.45em 0.6em;
+  border: 1px solid var(--700);
+  border-radius: 2px;
+  background: var(--900);
+  color: var(--000);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.82em;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.doli-cndbg-empty {
+  padding: 0.75em 0.5em;
+  color: var(--300);
+  font-style: italic;
+  font-size: 0.85em;
+  line-height: 1.5;
+}
+
+@media (max-width: 640px) {
+  .doli-cndbg-sidebar {
+    width: 150px;
+    min-width: 130px;
+  }
+  .doli-cndbg-body {
+    flex-direction: column;
+  }
+  .doli-cndbg-sidebar {
+    width: 100%;
+    max-height: 30vh;
+    border-right: none;
+    border-bottom: 1px solid var(--700);
+  }
 }

@@ -12,6 +12,55 @@ import './styles.css';
 
 const BLOCK_CLASS = 'doli-cn-block';
 
+// ── Reasoning sub-block ─────────────────────────────────────
+// Mirrors the assistant panel: a collapsed <details> above the narration,
+// expanded while the model is thinking and folded away once it starts writing.
+
+const REASONING_CLASS = 'doli-cn-reasoning';
+const REASONING_TITLE_CLASS = 'doli-cn-reasoning-title';
+const REASONING_TEXT_CLASS = 'doli-cn-reasoning-text';
+
+function buildReasoningBlock(): HTMLDetailsElement {
+  const details = document.createElement('details');
+  details.className = REASONING_CLASS;
+  details.style.display = 'none';
+
+  const summary = document.createElement('summary');
+  summary.className = REASONING_TITLE_CLASS;
+  summary.textContent = t('ui.reasoning');
+
+  const pre = document.createElement('pre');
+  pre.className = REASONING_TEXT_CLASS;
+
+  details.appendChild(summary);
+  details.appendChild(pre);
+  return details;
+}
+
+/** Hide and clear the reasoning block (a fresh generation is starting). */
+function resetReasoning(block: HTMLElement): void {
+  const details = block.querySelector(`.${REASONING_CLASS}`) as HTMLDetailsElement | null;
+  if (!details) return;
+  details.open = false;
+  details.style.display = 'none';
+  const summary = details.querySelector(`.${REASONING_TITLE_CLASS}`);
+  if (summary) summary.textContent = t('ui.reasoning');
+  const pre = details.querySelector(`.${REASONING_TEXT_CLASS}`);
+  if (pre) pre.textContent = '';
+}
+
+/**
+ * Fold the reasoning block away once generation ends and label it with the
+ * captured character count, matching the assistant panel's behaviour.
+ */
+export function renderNarrationReasoningDone(block: HTMLElement, chars: number): void {
+  const details = block.querySelector(`.${REASONING_CLASS}`) as HTMLDetailsElement | null;
+  if (!details || chars <= 0) return;
+  const summary = details.querySelector(`.${REASONING_TITLE_CLASS}`);
+  if (summary) summary.textContent = t('ui.reasoning_done', { chars });
+  details.open = false;
+}
+
 /** Options for creating a narration block. */
 export interface NarrationBlockOptions {
   /** Current turn number (displayed in header). */
@@ -22,6 +71,8 @@ export interface NarrationBlockOptions {
   autoGenerateEnabled?: boolean;
   /** Callback when the user toggles the auto-generate checkbox. */
   onToggleAutoGenerate?: (enabled: boolean) => void;
+  /** Header label override (defaults to the combat narration header). */
+  headerLabel?: string;
 }
 
 /**
@@ -37,6 +88,7 @@ export function insertNarrationBlock(
     onRegenerate,
     autoGenerateEnabled = true,
     onToggleAutoGenerate,
+    headerLabel,
   } = opts;
   // SugarCube renders passage content into `#passages .passage`
   const passage = document.querySelector('#passages .passage');
@@ -52,7 +104,7 @@ export function insertNarrationBlock(
 
   const label = document.createElement('span');
   label.className = 'doli-cn-header-label';
-  label.textContent = t('combat.narration_header');
+  label.textContent = headerLabel || t('combat.narration_header');
 
   const turnTag = document.createElement('span');
   turnTag.className = 'doli-cn-header-turn';
@@ -105,6 +157,7 @@ export function insertNarrationBlock(
   body.textContent = t('combat.generating');
 
   block.appendChild(header);
+  block.appendChild(buildReasoningBlock());
   block.appendChild(body);
   passage.prepend(block);
 
@@ -113,11 +166,100 @@ export function insertNarrationBlock(
 
 /**
  * Update a narration block to show the generated text (success state).
+ *
+ * Preserves the user's collapsed state — resetting `className` outright
+ * would silently re-expand a block the user folded during streaming.
  */
 export function renderNarrationSuccess(block: HTMLElement, text: string): void {
-  block.className = BLOCK_CLASS;
+  const collapsed = block.classList.contains(`${BLOCK_CLASS}--collapsed`);
+  block.className = collapsed
+    ? `${BLOCK_CLASS} ${BLOCK_CLASS}--collapsed`
+    : BLOCK_CLASS;
   const body = block.querySelector('.doli-cn-body');
   if (body) body.textContent = text;
+}
+
+/**
+ * Incremental writer for streamed narration.
+ *
+ * The block keeps its `--loading` chrome until the first token arrives, then
+ * flips to `--streaming`.  Writes are coalesced into one DOM update per
+ * animation frame: narration arrives in hundreds of tiny deltas, and writing
+ * each one synchronously thrashes layout inside the passage container.
+ *
+ * The final text must still be committed through `renderNarrationSuccess`,
+ * which is what applies post-processing and clears the streaming state.
+ */
+export class NarrationStream {
+  private block: HTMLElement | null;
+  private body: HTMLElement | null;
+  private reasoningWrap: HTMLDetailsElement | null;
+  private reasoningText: HTMLElement | null;
+  private rafId = 0;
+  private pending = false;
+  private latest = '';
+  private latestReasoning = '';
+  private hasReasoning = false;
+  private started = false;
+
+  constructor(block: HTMLElement) {
+    this.block = block;
+    this.body = block.querySelector('.doli-cn-body');
+    this.reasoningWrap = block.querySelector(`.${REASONING_CLASS}`);
+    this.reasoningText = block.querySelector(`.${REASONING_TEXT_CLASS}`);
+  }
+
+  /** Queue the full text accumulated so far. */
+  update(text: string): void {
+    this.latest = text;
+    this.schedule();
+  }
+
+  /** Queue the full reasoning accumulated so far. */
+  updateReasoning(text: string): void {
+    this.latestReasoning = text;
+    this.hasReasoning = true;
+
+    // Reveal the block on the first delta so progress is visible.
+    if (this.reasoningWrap && this.reasoningWrap.style.display === 'none') {
+      this.reasoningWrap.style.display = '';
+      this.reasoningWrap.open = true;
+    }
+    this.schedule();
+  }
+
+  private schedule(): void {
+    if (!this.started) {
+      this.started = true;
+      if (this.block?.isConnected) {
+        // Drop the italic "generating..." placeholder as soon as real
+        // content exists, so the first token doesn't render as loading text.
+        this.block.classList.remove(`${BLOCK_CLASS}--loading`);
+        this.block.classList.add(`${BLOCK_CLASS}--streaming`);
+      }
+    }
+
+    if (this.pending) return;
+    this.pending = true;
+    this.rafId = requestAnimationFrame(() => {
+      this.pending = false;
+      // SugarCube re-renders the passage container on navigation, which
+      // detaches the block.  Silently stop writing instead of throwing.
+      if (!this.block?.isConnected) return;
+      if (this.body) this.body.textContent = this.latest;
+      if (this.hasReasoning && this.reasoningText) {
+        this.reasoningText.textContent = this.latestReasoning;
+      }
+    });
+  }
+
+  /** Cancel any queued frame (call before committing the final text). */
+  cancel(): void {
+    if (this.pending) {
+      cancelAnimationFrame(this.rafId);
+      this.pending = false;
+    }
+  }
 }
 
 /**
@@ -163,6 +305,9 @@ export function renderNarrationLoading(block: HTMLElement): void {
   block.className = `${BLOCK_CLASS} ${BLOCK_CLASS}--loading`;
   const body = block.querySelector('.doli-cn-body');
   if (body) body.textContent = t('combat.generating');
+  // A regenerate starts a brand-new generation — drop the previous attempt's
+  // chain of thought instead of letting it linger above the new text.
+  resetReasoning(block);
 }
 
 /**

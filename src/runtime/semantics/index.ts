@@ -88,6 +88,15 @@ export {
   TARGET_KEYS,
 } from './actions.js';
 
+// Enemy ejaculation statistics → locations
+export {
+  ENEMY_EJACULATION_SITE_STATS,
+  ENEMY_EJACULATION_TOTAL_STAT,
+  getEjaculationSiteIncrements,
+  getTotalEjaculationStatDelta,
+  type EjaculationSiteStat,
+} from './ejaculation.js';
+
 // Player statistics (raw variable definitions and snapshots)
 export {
   PLAYER_STATS_KEYS,
@@ -103,3 +112,6 @@ export {
   groupStatsByCategory,
   type StatMetadata,
 } from './player-stats-labels.js';
+
+// Physiological / menstrual cycle and pregnancy snapshot
+export { collectPlayerCycle } from './cycle.js';

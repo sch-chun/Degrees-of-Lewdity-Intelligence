@@ -18,6 +18,10 @@
  * fire (no short-circuit), and the final list is sorted by priority.
  */
 import type { ExtractionContext, MechanismEvent } from './types.js';
+import {
+  getEjaculationSiteIncrements,
+  getTotalEjaculationStatDelta,
+} from '../semantics/ejaculation.js';
 
 /** Priority constants — lower number = higher priority. */
 const PRIORITY = {
@@ -42,6 +46,8 @@ export function normalizeEvents(ctx: ExtractionContext): MechanismEvent[] {
   // Run all rule dimensions.
   extractMilestoneEvents(ctx, events);
   extractOrgasmEvents(ctx, events);
+  extractClimaxEvents(ctx, events);
+  extractEnemyOutcomeEvents(ctx, events);
   extractControlEvents(ctx, events);
   extractConsentEvents(ctx, events);
   extractContactEvents(ctx, events);
@@ -54,6 +60,30 @@ export function normalizeEvents(ctx: ExtractionContext): MechanismEvent[] {
   // Sort by priority (stable sort preserves insertion order within same priority).
   events.sort((a, b) => a.priority - b.priority);
 
+  return events;
+}
+
+/**
+ * Normalize the closing ("finale") passage extraction.
+ *
+ * DoL's closing passage (`Molestation Ejaculation`, `Xxx Finish`) runs
+ * `<<ejaculation>>` and `<<endcombat>>` in one go; `<<endcombat>>` resets
+ * body-use / body-state / position / clothing (via `<<clotheson>>`) state,
+ * so the raw diff against the last combat turn is full of teardown noise
+ * (`contact.disengage`, `penetration.end`, `clothing.equip`, ...).
+ *
+ * Only climax-related events are meaningful on this passage:
+ * - `orgasm.enemy`      — the enemy ejaculation executed by this passage
+ * - `orgasm.player`     — in case the closing passage also triggered the player
+ * - `orgasm.enemy_mid`  — never fires on a finale (combat already ended)
+ */
+export function normalizeFinaleEvents(ctx: ExtractionContext): MechanismEvent[] {
+  const events: MechanismEvent[] = [];
+
+  extractOrgasmEvents(ctx, events);
+  extractClimaxEvents(ctx, events);
+
+  events.sort((a, b) => a.priority - b.priority);
   return events;
 }
 
@@ -129,6 +159,157 @@ function extractOrgasmEvents(ctx: ExtractionContext, out: MechanismEvent[]): voi
     provenance: 'orgasm_diff',
     priority: PRIORITY.ORGASM,
   });
+}
+
+// ── 2b. Enemy climax / ejaculation ────────────────────────
+
+/** Summarize newly added body liquids as "face:semen+1, thigh:semen+5". */
+function summarizeNewLiquids(
+  changes: { part: string; liquid: string; from: number; to: number }[],
+): string {
+  return changes
+    .filter((c) => c.to > c.from)
+    .map((c) => `${c.part}:${c.liquid}+${c.to - c.from}`)
+    .join(', ');
+}
+
+/**
+ * Detects enemy climax / ejaculation from the state deltas.
+ *
+ * Sources (verified against DoL 0.5.12.13):
+ * - `state.stats` `$ejacstat` / `*ejacstat` increments — the ONLY trace left
+ *   by the human `<<ejaculation>>` widget (it no longer touches
+ *   `$enemyejaculated`, which only `<<beastejaculation>>` bumps).
+ * - `delta.enemyEjaculatedDelta > 0` — beast encounters.
+ * - `delta.npcOrgasmIncrements` / `delta.midOrgasmTriggered` — multi-orgasm
+ *   enemies (`setupMidOrgasm`) climax mid-fight while combat continues.
+ *
+ * Emits:
+ * - `orgasm.enemy`     — the enemy climax / ejaculation (usually on the
+ *                        closing passage or a `Finish` step); carries the
+ *                        ejaculation sites, new body liquids and arousal.
+ * - `orgasm.enemy_mid` — a mid-fight climax of a multi-orgasm enemy; the
+ *                        fight is NOT over (arousal was halved).
+ */
+function extractClimaxEvents(ctx: ExtractionContext, out: MechanismEvent[]): void {
+  const { delta, currState } = ctx;
+
+  const siteIncrements = getEjaculationSiteIncrements(delta.statChanges);
+  const ejacStatDelta = getTotalEjaculationStatDelta(delta.statChanges);
+  // `ejacstat` is the reliable total (human `<<ejaculation>>` and
+  // `<<beastejaculation>>` both bump it).  A lone site counter also counts,
+  // EXCEPT when the player just orgasmed: `<<orgasm>>` can bump
+  // `oralejacstat` on its own (self-suck) without any enemy ejaculation.
+  const ejaculatedThisPassage =
+    ejacStatDelta > 0 ||
+    delta.enemyEjaculatedDelta > 0 ||
+    (siteIncrements.length > 0 && !delta.playerOrgasmTriggered);
+
+  if (ejaculatedThisPassage) {
+    const sitesText = siteIncrements
+      .map((s) => (s.count > 1 ? `${s.site} x${s.count}` : s.site))
+      .join(', ');
+    const newLiquids = summarizeNewLiquids(delta.bodyLiquidChanges);
+    const actorSlot = currState.npcs.length === 1 ? currState.npcs[0].npcSlot : null;
+
+    const eventDelta: Record<string, any> = {
+      ejaculationSites: sitesText || 'unspecified',
+      ejacstatDelta: ejacStatDelta || delta.enemyEjaculatedDelta,
+      enemyArousal: `${currState.combat.enemyArousal}/${currState.combat.enemyArousalMax}`,
+    };
+    if (currState.combat.finale) eventDelta.closingPassage = 'yes';
+    if (newLiquids) eventDelta.newLiquids = newLiquids;
+
+    const evidence = ['player.stats.ejacstat'];
+    if (siteIncrements.length) evidence.push(...siteIncrements.map((s) => `player.stats.${s.statKey}`));
+    if (delta.enemyEjaculatedDelta > 0) evidence.push('combat.enemyEjaculated');
+
+    out.push({
+      eventType: 'orgasm.enemy',
+      actorSlot,
+      targetSlot: -1,
+      intent: {},
+      delta: eventDelta,
+      outcome: 'observed',
+      evidence,
+      provenance: 'ejaculation_stat_diff',
+      priority: PRIORITY.ORGASM,
+    });
+  }
+
+  // Mid-fight climax of multi-orgasm enemies — combat continues.
+  if (!currState.combat.finale) {
+    const increments = delta.npcOrgasmIncrements;
+    const midFlag = delta.midOrgasmTriggered || currState.combat.midOrgasm;
+
+    if (increments.length > 0) {
+      for (const inc of increments) {
+        const orgasmsText = inc.maxOrgasms != null ? `${inc.to}/${inc.maxOrgasms}` : String(inc.to);
+        out.push({
+          eventType: 'orgasm.enemy_mid',
+          actorSlot: inc.npcSlot,
+          targetSlot: -1,
+          intent: {},
+          delta: {
+            orgasms: orgasmsText,
+            orgasmsFrom: inc.from,
+            continued: 'combat continues (multi-orgasm enemy; arousal halved)',
+            enemyArousal: `${currState.combat.enemyArousal}/${currState.combat.enemyArousalMax}`,
+          },
+          outcome: 'observed',
+          evidence: [`npc[${inc.npcSlot}].orgasms`],
+          provenance: 'npc_orgasm_diff',
+          priority: PRIORITY.ORGASM,
+        });
+      }
+    } else if (midFlag) {
+      out.push({
+        eventType: 'orgasm.enemy_mid',
+        actorSlot: currState.npcs.length === 1 ? currState.npcs[0].npcSlot : null,
+        targetSlot: -1,
+        intent: {},
+        delta: {
+          continued: 'combat continues (multi-orgasm enemy; arousal halved)',
+          enemyArousal: `${currState.combat.enemyArousal}/${currState.combat.enemyArousalMax}`,
+        },
+        outcome: 'observed',
+        evidence: ['combat.midOrgasm'],
+        provenance: 'mid_orgasm_flag',
+        priority: PRIORITY.ORGASM,
+      });
+    }
+  }
+}
+
+// ── 2c. Enemy outcomes (wounded) ──────────────────────────
+
+/**
+ * Detects enemy-side wound signals from the combat-level counter.
+ *
+ * `$enemywounded` increments when an enemy is wounded (`ejaculation.twee`).
+ * It is cumulative for the encounter, so only a positive delta fires.
+ */
+function extractEnemyOutcomeEvents(ctx: ExtractionContext, out: MechanismEvent[]): void {
+  const { delta, currState } = ctx;
+
+  if (delta.enemyWoundedDelta > 0) {
+    out.push({
+      eventType: 'enemy.wounded',
+      actorSlot: null,
+      targetSlot: null,
+      intent: {},
+      delta: {
+        enemyWoundedDelta: delta.enemyWoundedDelta,
+        enemyWounded: currState.combat.enemyWounded,
+        enemyHealth: currState.combat.enemyHealth,
+        enemyHealthMax: currState.combat.enemyHealthMax,
+      },
+      outcome: 'hit',
+      evidence: ['combat.enemyWounded', 'combat.enemyHealth'],
+      provenance: 'enemy_outcome_diff',
+      priority: PRIORITY.PENETRATION,
+    });
+  }
 }
 
 // ── 3. Control ─────────────────────────────────────────────

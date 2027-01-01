@@ -9,6 +9,7 @@
  */
 import { Assistant } from './assistant/index.js';
 import { CombatNarrator } from './combat-narrator/index.js';
+import { SceneNarrator } from './scene-narrator/index.js';
 import { Runtime } from './runtime/index.js';
 import { Logger, MOD_NAME, MOD_VERSION } from './utils/index.js';
 import { DebugConsole } from './utils/debug.js';
@@ -18,6 +19,7 @@ const logger = new Logger(MOD_NAME);
 export class DoliMain {
   readonly assistant: Assistant;
   readonly combatNarrator: CombatNarrator;
+  readonly sceneNarrator: SceneNarrator;
   readonly runtime: Runtime;
 
   /**
@@ -31,6 +33,11 @@ export class DoliMain {
     this.runtime = new Runtime();
     this.assistant = new Assistant(this.runtime);
     this.combatNarrator = new CombatNarrator(this.runtime);
+    this.sceneNarrator = new SceneNarrator(
+      this.runtime,
+      this.combatNarrator.debugStore,
+      () => this.combatNarrator.lifecyclePhase,
+    );
 
     // Wire up debug console (lazy-bound to avoid forward-reference issues)
     this.debug = new DebugConsole(() => this);
@@ -56,6 +63,9 @@ export class DoliMain {
     // Always attach combat narrator, as it's a background system that collects combat states.
     // The options only control whether it produces output or not.
     this.combatNarrator.attach();
+    // Scene narrator shares the combat narrator's debug store; combat hooks
+    // are bound first so combat lifecycle transitions run before scene checks.
+    this.sceneNarrator.attach();
 
     // Only attach assistant UI if enabled in save config
     const config = this.runtime.saveConfig.get();

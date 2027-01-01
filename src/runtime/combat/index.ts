@@ -20,8 +20,9 @@ export type {
 } from './types.js';
 
 export { collectStateSnapshot } from './state-collector.js';
-export { captureIntent, hasActiveIntent } from './intent-capture.js';
+export type { CollectSnapshotOptions } from './state-collector.js';
+export { captureIntent, hasActiveIntent, emptyIntent } from './intent-capture.js';
 export { computeDelta } from './delta-computer.js';
-export { normalizeEvents } from './event-normalizer.js';
+export { normalizeEvents, normalizeFinaleEvents } from './event-normalizer.js';
 export { EventExtractor } from './event-extractor.js';
 export type { TurnExtractionResult } from './event-extractor.js';

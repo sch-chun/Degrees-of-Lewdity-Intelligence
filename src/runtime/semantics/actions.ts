@@ -427,7 +427,11 @@ export const SUB_ACTION_KEYS = ['askAction', 'mockaction'] as const;
 export const ALL_ACTION_KEYS = [...BODY_ACTION_KEYS, ...SUB_ACTION_KEYS] as const;
 
 /** Player target-slot keys. */
-export const TARGET_KEYS = ['mouthtarget', 'lefttarget', 'righttarget', 'feettarget'] as const;
+export const TARGET_KEYS = [
+  'mouthtarget', 'lefttarget', 'righttarget', 'feettarget',
+  'penistarget', 'vaginatarget', 'anustarget', 'chesttarget', 'thightarget',
+  'vaginadoubletarget', 'anusdoubletarget',
+] as const;
 
 export type CombatActionKey = typeof ALL_ACTION_KEYS[number];
 export type CombatTargetKey = typeof TARGET_KEYS[number];
@@ -457,6 +461,16 @@ const COMBAT_VAR_LABELS: Record<string, string> = {
   lefttarget:   'left hand target',
   righttarget:  'right hand target',
   feettarget:   'feet target',
+  penistarget:  'penis target',
+  vaginatarget: 'vagina target',
+  anustarget:   'anus target',
+  chesttarget:  'chest target',
+  thightarget:  'thigh target',
+  vaginadoubletarget: 'vagina double target',
+  anusdoubletarget:   'anus double target',
+  // Extra body-use keys
+  bottomuse:    'bottom',
+  neckuse:      'neck',
   // NPC body-part targeting keys
   lefthand:     'left hand',
   righthand:    'right hand',

@@ -24,7 +24,8 @@ import { renderMarkdown, StreamThrottle } from '../../utils/markdown.js';
 
 type AssistantDom = {
   root: HTMLDivElement;
-  reasoningWrap: HTMLDivElement;
+  reasoningWrap: HTMLDetailsElement;
+  reasoningTitle: HTMLElement;
   reasoningText: HTMLPreElement;
   toolsWrap: HTMLDivElement;
   textEl: HTMLDivElement;
@@ -37,6 +38,12 @@ type LiveAssistantState = AssistantDom & {
   inputByCallId: Map<string, unknown>;
   toolCardByCallId: Map<string, HTMLDetailsElement>;
   streamThrottle: StreamThrottle;
+  /**
+   * Separate RAF-throttled writer for the reasoning block.  Chain-of-thought
+   * can run to several thousand characters; re-assigning `textContent` on
+   * every delta is O(n²) and visibly janky.
+   */
+  reasoningThrottle: StreamThrottle;
 };
 
 type ToolCardStatus = 'input' | 'success' | 'error' | 'denied' | 'approval';
@@ -319,6 +326,11 @@ export class ChatPanel {
     this.sendBtn.title = t('ui.send');
     this.sendBtn.setAttribute('aria-label', t('ui.send'));
     this.sendBtn.addEventListener('click', () => {
+      // While a request is in flight the same button acts as "stop".
+      if (this.isSending) {
+        this.abortController?.abort();
+        return;
+      }
       void this.handleSend();
     });
 
@@ -515,11 +527,14 @@ export class ChatPanel {
       root.classList.add(`${CSS_PREFIX}msg-streaming`);
     }
 
-    const reasoningWrap = document.createElement('div');
+    // Reasoning is a collapsible <details>: expanded while the model is
+    // thinking (so the user sees progress), collapsed once the answer lands
+    // so it doesn't push the actual reply off-screen.
+    const reasoningWrap = document.createElement('details');
     reasoningWrap.className = `${CSS_PREFIX}reasoning`;
     reasoningWrap.style.display = 'none';
 
-    const reasoningTitle = document.createElement('div');
+    const reasoningTitle = document.createElement('summary');
     reasoningTitle.className = `${CSS_PREFIX}section-title`;
     reasoningTitle.textContent = t('ui.reasoning');
 
@@ -545,6 +560,7 @@ export class ChatPanel {
     return {
       root,
       reasoningWrap,
+      reasoningTitle,
       reasoningText,
       toolsWrap,
       textEl,
@@ -638,6 +654,13 @@ export class ChatPanel {
       dom.textEl.innerHTML = renderMarkdown(assistantText);
     } else {
       dom.textEl.textContent = '';
+    }
+
+    // Replayed history starts collapsed — label it with the same character
+    // count used for live turns so the header reads consistently.
+    const reasoningChars = dom.reasoningText.textContent?.length ?? 0;
+    if (reasoningChars > 0) {
+      dom.reasoningTitle.textContent = t('ui.reasoning_done', { chars: reasoningChars });
     }
   }
 
@@ -769,10 +792,12 @@ export class ChatPanel {
       inputByCallId: new Map<string, unknown>(),
       toolCardByCallId: new Map<string, HTMLDetailsElement>(),
       streamThrottle: new StreamThrottle(assistantDom.textEl),
+      reasoningThrottle: new StreamThrottle(assistantDom.reasoningText),
     };
 
     this.setSending(true);
-    this.abortController = new AbortController();
+    const controller = new AbortController();
+    this.abortController = controller;
     let sendFailed = false;
 
     try {
@@ -782,7 +807,8 @@ export class ChatPanel {
         settings,
         maxSteps: saveConfig.maxSteps,
         temperature: saveConfig.assistantTemperature,
-        signal: this.abortController.signal,
+        thinkingEffort: saveConfig.assistantThinkingEffort,
+        signal: controller.signal,
         callbacks: {
           onToken: (token) => {
             this.appendAssistantToken(token);
@@ -800,6 +826,7 @@ export class ChatPanel {
             logger.info(
               `Step ${info.stepNumber}: reason=${info.finishReason}, tools=${info.toolCalls.length}`,
             );
+            this.markReasoningStepBreak(info.stepNumber);
           },
         },
       });
@@ -819,16 +846,25 @@ export class ChatPanel {
       }
 
     } catch (err) {
-      const llmError = err instanceof LLMError
-        ? err
-        : classifyError(err);
+      if (controller.signal.aborted) {
+        // User pressed stop. Any partial text stays on screen — it is not
+        // persisted (the turn never completed), but wiping it mid-read
+        // would look like a crash.
+        this.completeLiveAssistantStopped();
+        logger.info('Generation stopped by user');
+        sendFailed = true;
+      } else {
+        const llmError = err instanceof LLMError
+          ? err
+          : classifyError(err);
 
-      this.completeLiveAssistantError(llmError);
-      // Error messages are transient — don't persist to conversation history.
-      // The structured error DOM (with collapsible detail) stays in the live
-      // assistant block; we skip renderConversation() below to preserve it.
-      logger.warn('LLM error:', llmError.type, llmError.message);
-      sendFailed = true;
+        this.completeLiveAssistantError(llmError);
+        // Error messages are transient — don't persist to conversation history.
+        // The structured error DOM (with collapsible detail) stays in the live
+        // assistant block; we skip renderConversation() below to preserve it.
+        logger.warn('LLM error:', llmError.type, llmError.message);
+        sendFailed = true;
+      }
     } finally {
       this.setSending(false);
       this.abortController = null;
@@ -850,10 +886,49 @@ export class ChatPanel {
 
   private appendReasoningToken(token: string): void {
     if (!this.liveAssistant) return;
-    this.liveAssistant.reasoningBuffer += token;
-    this.liveAssistant.reasoningWrap.style.display = '';
-    this.liveAssistant.reasoningText.textContent = this.liveAssistant.reasoningBuffer;
+    const live = this.liveAssistant;
+    live.reasoningBuffer += token;
+
+    // Expand on the first reasoning delta so the user can follow along.
+    if (live.reasoningWrap.style.display === 'none') {
+      live.reasoningWrap.style.display = '';
+      live.reasoningWrap.open = true;
+    }
+
+    live.reasoningThrottle.update(live.reasoningBuffer);
     this.scrollToBottom();
+  }
+
+  /**
+   * Separate the reasoning of consecutive ReAct steps.
+   *
+   * A multi-step run streams every step's chain-of-thought into the same
+   * block; without a break the transcript reads as one muddled thought and
+   * you lose track of which tool call each stretch of reasoning belongs to.
+   */
+  private markReasoningStepBreak(completedStep: number): void {
+    const live = this.liveAssistant;
+    if (!live || live.reasoningBuffer.trim().length === 0) return;
+
+    live.reasoningBuffer += `\n\n${t('ui.reasoning_step', { step: completedStep + 1 })}\n\n`;
+    live.reasoningThrottle.update(live.reasoningBuffer);
+  }
+
+  /**
+   * Settle the reasoning block once generation ends: commit any pending
+   * frame, annotate the summary with the captured character count, and
+   * collapse it so the answer is not pushed off-screen.
+   */
+  private settleReasoning(collapse: boolean): void {
+    const live = this.liveAssistant;
+    if (!live) return;
+
+    live.reasoningThrottle.flush();
+    const chars = live.reasoningBuffer.length;
+    if (chars === 0) return;
+
+    live.reasoningTitle.textContent = t('ui.reasoning_done', { chars });
+    if (collapse) live.reasoningWrap.open = false;
   }
 
   private handleToolCall(info: ToolCallInfo): void {
@@ -904,6 +979,7 @@ export class ChatPanel {
 
     // Cancel any pending streaming RAF before switching to innerHTML
     this.liveAssistant.streamThrottle.cancel();
+    this.settleReasoning(true);
 
     this.liveAssistant.root.classList.remove(`${CSS_PREFIX}msg-streaming`);
     if (isError) {
@@ -925,6 +1001,7 @@ export class ChatPanel {
     if (!this.liveAssistant) return;
 
     this.liveAssistant.streamThrottle.cancel();
+    this.settleReasoning(true);
     this.liveAssistant.root.classList.remove(`${CSS_PREFIX}msg-streaming`);
     this.liveAssistant.root.classList.add(`${CSS_PREFIX}msg-error`);
 
@@ -954,13 +1031,37 @@ export class ChatPanel {
   }
 
   /**
+   * Finish the live assistant block after the user pressed stop.
+   *
+   * Commits whatever was already streamed as-is. No error chrome is applied:
+   * stopping is a deliberate action, not a failure.
+   */
+  private completeLiveAssistantStopped(): void {
+    if (!this.liveAssistant) return;
+
+    this.liveAssistant.streamThrottle.cancel();
+    this.settleReasoning(true);
+    this.liveAssistant.root.classList.remove(`${CSS_PREFIX}msg-streaming`);
+
+    const partial = this.liveAssistant.textBuffer;
+    this.liveAssistant.textEl.innerHTML = partial.trim()
+      ? renderMarkdown(partial)
+      : `<div class="${CSS_PREFIX}stopped-hint">${t('msg.stopped')}</div>`;
+  }
+
+  /**
    * Toggle the sending state — disables input during generation.
    */
   private setSending(sending: boolean): void {
     this.isSending = sending;
     if (this.sendBtn) {
-      this.sendBtn.disabled = sending;
-      this.sendBtn.textContent = sending ? '⏳' : '▶';
+      // Never disable: mid-request the button morphs into "stop".
+      this.sendBtn.disabled = false;
+      this.sendBtn.textContent = sending ? '■' : '▶';
+      const label = sending ? t('ui.stop') : t('ui.send');
+      this.sendBtn.title = label;
+      this.sendBtn.setAttribute('aria-label', label);
+      this.sendBtn.classList.toggle(`${CSS_PREFIX}send-btn-stop`, sending);
     }
     if (this.inputEl) {
       this.inputEl.disabled = sending;

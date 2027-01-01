@@ -18,7 +18,13 @@ import type { SaveConfigManager } from '../save.js';
 import { NetworkStatus } from '../../network.js';
 import type { NetworkDiagnostics } from '../../network.js';
 import { DEFAULT_COMBAT_PROMPT_TEMPLATE } from '../../../combat-narrator/renderer.js';
+import { DEFAULT_SCENE_SYSTEM_PROMPT } from '../../../scene-narrator/renderer.js';
+import {
+  COMBAT_INFO_CATEGORY_IDS,
+  type CombatInfoToggles,
+} from '../../../combat-narrator/info-categories.js';
 import { DEFAULT_SYSTEM_PROMPT } from '../../constants.js';
+import { THINKING_EFFORTS, normalizeThinkingEffort } from '../../thinking.js';
 
 // Minimal custom styles (only for things with no native equivalent)
 import './styles.css';
@@ -69,6 +75,9 @@ export class OptionsTabRenderer {
 
     // Combat narrator section
     container.appendChild(this.buildCombatSection());
+
+    // General scene narrator section
+    container.appendChild(this.buildSceneSection());
 
     // Data control section
     container.appendChild(this.buildDataSection());
@@ -128,6 +137,22 @@ export class OptionsTabRenderer {
     this.appendNumberItem(grid, 'doli-opt-assistantTemperature', t('settings.assistant_temperature'),
       config.assistantTemperature, 0, 2, 0.1);
 
+    // Thinking mode — controls whether chain-of-thought is requested at all
+    this.appendSelectItem(grid, 'doli-opt-assistantThinking',
+      t('settings.assistant_thinking'), config.assistantThinkingEffort,
+      THINKING_EFFORTS.map((effort) => ({
+        value: effort,
+        label: t(`settings.thinking_${effort}`),
+      })));
+
+    const thinkingNote = document.createElement('div');
+    thinkingNote.className = 'settingsToggleItemWide';
+    const thinkingNoteSpan = document.createElement('span');
+    thinkingNoteSpan.className = 'small-description';
+    thinkingNoteSpan.textContent = t('settings.assistant_thinking_desc');
+    thinkingNote.appendChild(thinkingNoteSpan);
+    grid.appendChild(thinkingNote);
+
     // System prompt — reusable prompt editor with per-field reset
     const displaySystemPrompt = config.systemPrompt || DEFAULT_SYSTEM_PROMPT;
     this.appendPromptEditor(grid, 'doli-opt-systemPrompt', t('settings.system_prompt'),
@@ -171,6 +196,22 @@ export class OptionsTabRenderer {
     this.appendNumberItem(grid, 'doli-opt-combatTemperature',
       t('settings.combat_temperature'), config.combatTemperature, 0, 2, 0.1);
 
+    // Thinking mode for narration
+    this.appendSelectItem(grid, 'doli-opt-combatThinking',
+      t('settings.combat_thinking'), config.combatThinkingEffort,
+      THINKING_EFFORTS.map((effort) => ({
+        value: effort,
+        label: t(`settings.thinking_${effort}`),
+      })));
+
+    const combatThinkingNote = document.createElement('div');
+    combatThinkingNote.className = 'settingsToggleItemWide';
+    const combatThinkingNoteSpan = document.createElement('span');
+    combatThinkingNoteSpan.className = 'small-description';
+    combatThinkingNoteSpan.textContent = t('settings.combat_thinking_desc');
+    combatThinkingNote.appendChild(combatThinkingNoteSpan);
+    grid.appendChild(combatThinkingNote);
+
     // Max tokens
     this.appendNumberItem(grid, 'doli-opt-combatMaxTokens',
       t('settings.combat_max_tokens'), config.combatMaxTokens, 64, 65536);
@@ -180,10 +221,23 @@ export class OptionsTabRenderer {
       t('settings.combat_history_window'), config.combatHistoryWindowTurns, 0, 20,
       t('settings.combat_history_window_desc'), undefined, 'settingsToggleItem');
 
+    // Pre-combat history steps included in turn 0 context
+    this.appendNumberItemWithDesc(grid, 'doli-opt-combatPreCombatSteps',
+      t('settings.combat_pre_combat_steps'), config.combatPreCombatSteps, 0, 10,
+      t('settings.combat_pre_combat_steps_desc'), 1, 'settingsToggleItem');
+
     // Include original text
     this.appendToggleItemWithDesc(grid, 'doli-opt-combatIncludeOriginal',
       t('settings.combat_include_original'), config.combatIncludeOriginalText,
       t('settings.combat_include_original_desc'), 'settingsToggleItem');
+
+    // Show the floating debug window (raw context + per-turn I/O)
+    this.appendToggleItemWithDesc(grid, 'doli-opt-combatDebugWindow',
+      t('settings.combat_debug_window'), config.combatDebugWindow,
+      t('settings.combat_debug_window_desc'), 'settingsToggleItem');
+
+    // State info category toggles — choose what is handed to the AI.
+    this.appendCombatInfoToggles(grid, config.combatInfoToggles);
 
     // Post-process regex pattern
     this.appendInputItemWithDesc(grid, 'doli-opt-combatPostProcessPattern',
@@ -204,7 +258,112 @@ export class OptionsTabRenderer {
     return grid;
   }
 
+  // ── Scene Narrator Config Section ────────────────────────
+
+  private buildSceneSection(): HTMLElement {
+    const grid = document.createElement('div');
+    grid.className = 'settingsGrid';
+
+    this.appendHeader(grid, t('settings.section_scene'));
+
+    const noteItem = document.createElement('div');
+    noteItem.className = 'settingsToggleItemWide';
+    const noteSpan = document.createElement('span');
+    noteSpan.className = 'small-description';
+    noteSpan.textContent = t('settings.scene_note');
+    noteItem.appendChild(noteSpan);
+    grid.appendChild(noteItem);
+
+    const config = this.saveConfigManager.get();
+
+    this.appendToggleItem(grid, 'doli-opt-enableSceneNarrator',
+      t('settings.enable_scene_narrator'), config.enableSceneNarrator);
+
+    this.appendNumberItem(grid, 'doli-opt-sceneTemperature',
+      t('settings.scene_temperature'), config.sceneTemperature, 0, 2, 0.1);
+
+    this.appendSelectItem(grid, 'doli-opt-sceneThinking',
+      t('settings.scene_thinking'), config.sceneThinkingEffort,
+      THINKING_EFFORTS.map((effort) => ({
+        value: effort,
+        label: t(`settings.thinking_${effort}`),
+      })));
+
+    const sceneThinkingNote = document.createElement('div');
+    sceneThinkingNote.className = 'settingsToggleItemWide';
+    const sceneThinkingNoteSpan = document.createElement('span');
+    sceneThinkingNoteSpan.className = 'small-description';
+    sceneThinkingNoteSpan.textContent = t('settings.scene_thinking_desc');
+    sceneThinkingNote.appendChild(sceneThinkingNoteSpan);
+    grid.appendChild(sceneThinkingNote);
+
+    this.appendNumberItem(grid, 'doli-opt-sceneMaxTokens',
+      t('settings.scene_max_tokens'), config.sceneMaxTokens, 64, 65536);
+
+    this.appendNumberItemWithDesc(grid, 'doli-opt-sceneHistoryWindowTurns',
+      t('settings.scene_history_window'), config.sceneHistoryWindowTurns, 0, 20,
+      t('settings.scene_history_window_desc'), undefined, 'settingsToggleItem');
+
+    this.appendNumberItemWithDesc(grid, 'doli-opt-scenePrecedingSteps',
+      t('settings.scene_preceding_steps'), config.scenePrecedingSteps, 0, 10,
+      t('settings.scene_preceding_steps_desc'), 2, 'settingsToggleItem');
+
+    this.appendInputItemWithDesc(grid, 'doli-opt-scenePostProcessPattern',
+      t('settings.scene_postprocess_pattern'), 'text', '/pattern/flags',
+      config.scenePostProcessPattern, t('settings.scene_postprocess_pattern_desc'));
+
+    this.appendInputItemWithDesc(grid, 'doli-opt-scenePostProcessReplacement',
+      t('settings.scene_postprocess_replacement'), 'text', '',
+      config.scenePostProcessReplacement, t('settings.scene_postprocess_replacement_desc'));
+
+    const displayTemplate = config.scenePromptTemplate || DEFAULT_SCENE_SYSTEM_PROMPT;
+    this.appendPromptEditor(grid, 'doli-opt-scenePromptTemplate',
+      t('settings.scene_prompt_template'),
+      t('settings.scene_prompt_placeholder'), displayTemplate, DEFAULT_SCENE_SYSTEM_PROMPT);
+
+    return grid;
+  }
+
   // ── Actions Section ──────────────────────────────────────
+
+  /**
+   * Render the per-category state-info toggle list.
+   * Each checkbox id follows `doli-opt-combatInfo-<categoryId>`.
+   */
+  private appendCombatInfoToggles(
+    parent: HTMLElement,
+    toggles: Partial<CombatInfoToggles> | undefined,
+  ): void {
+    const headerItem = document.createElement('div');
+    headerItem.className = 'settingsToggleItemWide';
+
+    const title = document.createElement('span');
+    title.className = 'small-description';
+    title.style.fontWeight = 'bold';
+    title.textContent = t('settings.combat_info_title');
+    headerItem.appendChild(title);
+
+    const desc = document.createElement('span');
+    desc.className = 'small-description';
+    desc.style.display = 'block';
+    desc.style.opacity = '0.7';
+    desc.textContent = t('settings.combat_info_desc');
+    headerItem.appendChild(desc);
+
+    parent.appendChild(headerItem);
+
+    for (const id of COMBAT_INFO_CATEGORY_IDS) {
+      const checked = toggles?.[id] !== false;
+      this.appendToggleItemWithDesc(
+        parent,
+        `doli-opt-combatInfo-${id}`,
+        t(`settings.combat_info_${id}`),
+        checked,
+        t(`settings.combat_info_${id}_desc`),
+        'settingsToggleItemWide',
+      );
+    }
+  }
 
   private buildActionsSection(): HTMLElement {
     const wrap = document.createElement('div');
@@ -680,6 +839,9 @@ export class OptionsTabRenderer {
     const systemPrompt = rawSystemPrompt === DEFAULT_SYSTEM_PROMPT.trim()
       ? ''
       : rawSystemPrompt;
+    const assistantThinkingEffort = normalizeThinkingEffort(
+      (document.getElementById('doli-opt-assistantThinking') as HTMLSelectElement)?.value,
+    );
 
     // 2b. Save save-bound config (combat narrator)
     const enableCombatNarrator = (document.getElementById('doli-opt-enableCombatNarrator') as HTMLInputElement)?.checked ?? false;
@@ -687,6 +849,9 @@ export class OptionsTabRenderer {
     const combatTemperature = this.clamp(
       this.parseNumericInput('doli-opt-combatTemperature', 0.7),
       0, 2,
+    );
+    const combatThinkingEffort = normalizeThinkingEffort(
+      (document.getElementById('doli-opt-combatThinking') as HTMLSelectElement)?.value,
     );
     const combatMaxTokens = this.clamp(
       Math.round(this.parseNumericInput('doli-opt-combatMaxTokens', 4096)),
@@ -696,7 +861,17 @@ export class OptionsTabRenderer {
       Math.round(this.parseNumericInput('doli-opt-combatHistoryWindowTurns', 3)),
       0, 20,
     );
+    const combatPreCombatSteps = this.clamp(
+      Math.round(this.parseNumericInput('doli-opt-combatPreCombatSteps', 1)),
+      0, 10,
+    );
     const combatIncludeOriginalText = (document.getElementById('doli-opt-combatIncludeOriginal') as HTMLInputElement)?.checked ?? false;
+    const combatDebugWindow = (document.getElementById('doli-opt-combatDebugWindow') as HTMLInputElement)?.checked ?? false;
+    const combatInfoToggles = {} as CombatInfoToggles;
+    for (const id of COMBAT_INFO_CATEGORY_IDS) {
+      const el = document.getElementById(`doli-opt-combatInfo-${id}`) as HTMLInputElement | null;
+      combatInfoToggles[id] = el ? el.checked : true;
+    }
     const combatPostProcessPattern = (document.getElementById('doli-opt-combatPostProcessPattern') as HTMLInputElement)?.value.trim() ?? '';
     const combatPostProcessReplacement = (document.getElementById('doli-opt-combatPostProcessReplacement') as HTMLInputElement)?.value ?? '';
     // Validate regex pattern if non-empty
@@ -713,12 +888,53 @@ export class OptionsTabRenderer {
       ? ''
       : rawCombatPromptTemplate;
 
+    // 2c. Save save-bound config (scene narrator)
+    const enableSceneNarrator = (document.getElementById('doli-opt-enableSceneNarrator') as HTMLInputElement)?.checked ?? false;
+    const sceneTemperature = this.clamp(
+      this.parseNumericInput('doli-opt-sceneTemperature', 0.8),
+      0, 2,
+    );
+    const sceneThinkingEffort = normalizeThinkingEffort(
+      (document.getElementById('doli-opt-sceneThinking') as HTMLSelectElement)?.value,
+    );
+    const sceneMaxTokens = this.clamp(
+      Math.round(this.parseNumericInput('doli-opt-sceneMaxTokens', 4096)),
+      64, 65536,
+    );
+    const sceneHistoryWindowTurns = this.clamp(
+      Math.round(this.parseNumericInput('doli-opt-sceneHistoryWindowTurns', 5)),
+      0, 20,
+    );
+    const scenePrecedingSteps = this.clamp(
+      Math.round(this.parseNumericInput('doli-opt-scenePrecedingSteps', 2)),
+      0, 10,
+    );
+    const scenePostProcessPattern = (document.getElementById('doli-opt-scenePostProcessPattern') as HTMLInputElement)?.value.trim() ?? '';
+    const scenePostProcessReplacement = (document.getElementById('doli-opt-scenePostProcessReplacement') as HTMLInputElement)?.value ?? '';
+    if (scenePostProcessPattern) {
+      const parsed = this.parseRegexLiteral(scenePostProcessPattern);
+      if (!parsed) {
+        this.showStatus(t('settings.scene_postprocess_invalid'));
+        return;
+      }
+    }
+    const rawScenePromptTemplate = (document.getElementById('doli-opt-scenePromptTemplate') as HTMLTextAreaElement)?.value.trim() ?? '';
+    const scenePromptTemplate = rawScenePromptTemplate === DEFAULT_SCENE_SYSTEM_PROMPT.trim()
+      ? ''
+      : rawScenePromptTemplate;
+
     this.saveConfigManager.update({
       enableAssistant, maxSteps, assistantTemperature, systemPrompt,
+      assistantThinkingEffort,
       enableCombatNarrator, combatGenerationMode, combatTemperature,
-      combatMaxTokens, combatHistoryWindowTurns,
-      combatIncludeOriginalText, combatPromptTemplate,
+      combatThinkingEffort,
+      combatMaxTokens, combatHistoryWindowTurns, combatPreCombatSteps,
+      combatIncludeOriginalText, combatDebugWindow, combatPromptTemplate,
       combatPostProcessPattern, combatPostProcessReplacement,
+      combatInfoToggles,
+      enableSceneNarrator, sceneTemperature, sceneThinkingEffort,
+      sceneMaxTokens, sceneHistoryWindowTurns, scenePrecedingSteps,
+      scenePostProcessPattern, scenePostProcessReplacement, scenePromptTemplate,
     });
 
     // 3. Persist browser config (async IndexedDB write).
@@ -726,6 +942,8 @@ export class OptionsTabRenderer {
 
     // Apply enableAssistant immediately
     this.applyAssistantVisibility(enableAssistant);
+    // Apply debug-window visibility immediately
+    this.applyCombatDebugVisibility(combatDebugWindow);
 
     this.showStatus(t('settings.saved'));
     logger.info('Settings saved via Options tab');
@@ -737,6 +955,7 @@ export class OptionsTabRenderer {
 
     // Apply enableAssistant from reset defaults
     this.applyAssistantVisibility(defaults.enableAssistant);
+    this.applyCombatDebugVisibility(defaults.combatDebugWindow);
 
     this.render();
     this.showStatus(t('settings.reset_done'));
@@ -759,6 +978,13 @@ export class OptionsTabRenderer {
     } else {
       assistant.detach();
     }
+  }
+
+  /** Show or hide the combat narration debug window based on config. */
+  private applyCombatDebugVisibility(enabled: boolean): void {
+    const narrator = (window as any).doli?.combatNarrator;
+    if (!narrator || typeof narrator.syncDebugWindow !== 'function') return;
+    narrator.syncDebugWindow(enabled);
   }
 
   /** Clamp a number to [min, max]. */

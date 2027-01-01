@@ -34,6 +34,7 @@ import {
   integrityLabel,
   submissiveLevel,
   formatMoney,
+  collectPlayerCycle,
 } from '../semantics/index.js';
 
 // ── get_player_status ───────────────────────────────────────
@@ -43,6 +44,7 @@ export const getPlayerStatus = tool({
     'Get the player character\'s core status dashboard including mental bars',
     '(trauma, stress, control), physical bars (pain, arousal, tiredness, hunger),',
     'money, willpower, physique, beauty, and active status effects.',
+    'Also includes menstrual/fertility cycle phase, fertile window, pregnancy risk and awareness-gated pregnancy status.',
     'Use this when the user asks about their character state, how they are doing,',
     'or when you need general context about the player.',
     'For detailed skills use get_skills; for clothing/appearance use get_clothing_appearance.',
@@ -112,6 +114,7 @@ export const getPlayerStatus = tool({
         controlled: safeRead(() => V.controlled, 0) > 0,
       },
       combatActive: safeRead(() => V.combat, 0) === 1,
+      cycle: collectPlayerCycle(V),
     };
   },
 });

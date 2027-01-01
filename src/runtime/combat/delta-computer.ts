@@ -34,6 +34,8 @@ export function computeDelta(prev: StateSnapshot, curr: StateSnapshot): DeltaSna
     enemyArousalDelta: curr.combat.enemyArousal - prev.combat.enemyArousal,
     enemyAngerDelta: curr.combat.enemyAnger - prev.combat.enemyAnger,
     enemyTrustDelta: curr.combat.enemyTrust - prev.combat.enemyTrust,
+    enemyWoundedDelta: curr.combat.enemyWounded - prev.combat.enemyWounded,
+    enemyEjaculatedDelta: curr.combat.enemyEjaculated - prev.combat.enemyEjaculated,
 
     // ── Structured diffs ──
     bodyUseChanges: diffRecord(prev.player.bodyUse, curr.player.bodyUse),
@@ -48,6 +50,8 @@ export function computeDelta(prev: StateSnapshot, curr: StateSnapshot): DeltaSna
 
     // ── Orgasm signals ──
     ...computeOrgasmSignals(prev, curr),
+    // ── Enemy climax / ejaculation signals ──
+    ...computeClimaxSignals(prev, curr),
   };
 }
 
@@ -225,4 +229,85 @@ function computeOrgasmSignals(
   }
 
   return { playerOrgasmTriggered: false, orgasmCountDelta: 0 };
+}
+
+/**
+ * Compute enemy climax / ejaculation signals.
+ *
+ * DoL 0.5.12.13 keeps three independent traces of an enemy climax:
+ * - `$ejaculatingMid` / `NPCList[i].orgasms` — multi-orgasm enemies climax
+ *   mid-fight (`setupMidOrgasm`) while combat continues;
+ * - `$ejacstat` + `*ejacstat` player-stat counters — bumped by the
+ *   `<<ejaculation>>` / `<<beastejaculation>>` widgets on the final climax
+ *   (human enemies no longer touch `$enemyejaculated`);
+ * - `$player.bodyliquid` — semen/goo/nectar landed on the player.
+ */
+function computeClimaxSignals(
+  prev: StateSnapshot,
+  curr: StateSnapshot,
+): Pick<
+  DeltaSnapshot,
+  'npcOrgasmIncrements' | 'midOrgasmTriggered' | 'statChanges' | 'bodyLiquidChanges'
+> {
+  // Per-NPC orgasm counter increments (multi-orgasm mid-fight climaxes).
+  const npcOrgasmIncrements: DeltaSnapshot['npcOrgasmIncrements'] = [];
+  const currNpcBySlot = new Map(curr.npcs.map((n) => [n.npcSlot, n]));
+  for (const prevNpc of prev.npcs) {
+    const currNpc = currNpcBySlot.get(prevNpc.npcSlot);
+    if (!currNpc) continue;
+    if (currNpc.orgasms > prevNpc.orgasms) {
+      npcOrgasmIncrements.push({
+        npcSlot: prevNpc.npcSlot,
+        from: prevNpc.orgasms,
+        to: currNpc.orgasms,
+        maxOrgasms: currNpc.maxOrgasms,
+      });
+    }
+  }
+
+  return {
+    npcOrgasmIncrements,
+    midOrgasmTriggered: curr.combat.midOrgasm === true,
+    statChanges: diffStats(prev.stats, curr.stats),
+    bodyLiquidChanges: diffBodyLiquids(prev.player.bodyLiquid, curr.player.bodyLiquid),
+  };
+}
+
+/** Diff the player statistics maps; missing keys count as 0. */
+function diffStats(
+  prev: Record<string, number | undefined>,
+  curr: Record<string, number | undefined>,
+): FieldChange[] {
+  const changes: FieldChange[] = [];
+  const allKeys = new Set([...Object.keys(prev), ...Object.keys(curr)]);
+  for (const key of allKeys) {
+    const from = prev[key] ?? 0;
+    const to = curr[key] ?? 0;
+    if (from !== to) {
+      changes.push({ field: key, from, to });
+    }
+  }
+  return changes;
+}
+
+/** Diff body-liquid amounts per part; missing parts/liquids count as 0. */
+function diffBodyLiquids(
+  prev: Record<string, Record<string, number>>,
+  curr: Record<string, Record<string, number>>,
+): DeltaSnapshot['bodyLiquidChanges'] {
+  const changes: DeltaSnapshot['bodyLiquidChanges'] = [];
+  const parts = new Set([...Object.keys(prev ?? {}), ...Object.keys(curr ?? {})]);
+  for (const part of parts) {
+    const prevPart = prev?.[part] ?? {};
+    const currPart = curr?.[part] ?? {};
+    const liquids = new Set([...Object.keys(prevPart), ...Object.keys(currPart)]);
+    for (const liquid of liquids) {
+      const from = prevPart[liquid] ?? 0;
+      const to = currPart[liquid] ?? 0;
+      if (from !== to) {
+        changes.push({ part, liquid: liquid as any, from, to });
+      }
+    }
+  }
+  return changes;
 }
