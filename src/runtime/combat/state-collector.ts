@@ -23,6 +23,8 @@ import type {
   ClothingSlotSnapshot,
   EntityAnchorState,
   BodyLiquidSnapshot,
+  BodyLiquidPersistencePartSnapshot,
+  BodyLiquidPersistenceSnapshot,
 } from './types.js';
 
 const logger = new Logger('Combat/StateCollector');
@@ -389,6 +391,7 @@ function collectPlayer(V: Record<string, any>): PlayerSnapshot {
     anatomy,
     cycle: collectPlayerCycle(V),
     bodyLiquid,
+    bodyLiquidPersistence: collectBodyLiquidPersistence(V),
     effects: {
       dissociation: safeRead(() => V.dissociation, 0),
       trance: safeRead(() => V.trance, 0),
@@ -402,6 +405,127 @@ function collectPlayer(V: Record<string, any>): PlayerSnapshot {
       panicViolence: safeRead(() => V.panicviolence, 0),
       panicParalysis: safeRead(() => V.panicparalysis, 0),
     },
+  };
+}
+
+// ── BodyLiquidPersistence integration ──────────────────────
+
+const BLP_INNER_PARTS = ['vagina', 'anus', 'mouth'] as const;
+const BLP_DEFAULT_CAPACITIES: Record<string, number> = { vagina: 100, anus: 100, mouth: 50 };
+const BLP_DEFAULT_MULTIPLIERS: Record<string, number> = { '5': 2.0, '4': 1.5, '3': 1.0, '2': 0.65, '1': 0.35 };
+
+function collectBlpMultipliers(raw: any): Record<string, number> {
+  const result: Record<string, number> = {};
+  for (const key of ['5', '4', '3', '2', '1']) {
+    const val = safeRead(() => Number(raw?.[key]), NaN);
+    result[key] = Number.isFinite(val) && val > 0 ? val : BLP_DEFAULT_MULTIPLIERS[key];
+  }
+  return result;
+}
+
+function projectBlpStage(ml: number, capacityMl: number): number {
+  if (!(ml > 0)) return 0;
+  const perPoint = capacityMl / 5;
+  if (!(perPoint > 0)) return 0;
+  return Math.max(1, Math.min(5, Math.ceil((ml - 1e-7) / perPoint)));
+}
+
+/**
+ * Read the optional BodyLiquidPersistence mod's canonical mL state.
+ *
+ * Prefers its public `getStats()` / `getCapacityMl()` API; falls back to
+ * `V.__blpState` directly when only the saved state is present.
+ * Returns null when the mod is not installed/active.
+ */
+function collectBodyLiquidPersistence(V: Record<string, any>): BodyLiquidPersistenceSnapshot | null {
+  const win = window as any;
+  const api = safeRead(() => win?.BodyLiquidPersistence, null);
+  const blpState = safeRead(() => V.__blpState, null);
+  if (!api && !blpState) return null;
+
+  const stats = api && typeof api.getStats === 'function'
+    ? safeRead(() => api.getStats(), null)
+    : null;
+
+  const baseDecayRaw = optionalNumber(safeRead(() => Number(stats?.decayMlPerHour), NaN))
+    ?? optionalNumber(safeRead(() => Number(api?.getDecayMlPerHour?.()), NaN))
+    ?? optionalNumber(safeRead(() => Number(win?.BodyLiquidPersistenceConfig?.decayMlPerHour), NaN))
+    ?? 10;
+  const baseDecay = Number.isFinite(baseDecayRaw) && baseDecayRaw > 0 ? baseDecayRaw : 10;
+
+  const multRaw = safeRead(() => stats?.decayPointMultipliers, null)
+    ?? (api && typeof api.getDecayPointMultipliers === 'function'
+      ? safeRead(() => api.getDecayPointMultipliers(), null)
+      : null)
+    ?? safeRead(() => win?.BodyLiquidPersistenceConfig?.decayPointMultipliers, null);
+  const multipliers = collectBlpMultipliers(multRaw);
+
+  const parts: Record<string, BodyLiquidPersistencePartSnapshot> = {};
+  let totalInternalMl = 0;
+
+  for (const part of BLP_INNER_PARTS) {
+    const statMillilitres = safeRead(() => stats?.mlPerLiquid?.[part], null);
+    const stateMillilitres = safeRead(() => blpState?.ml?.[part], null);
+
+    const liquids: Partial<Record<'semen' | 'goo' | 'nectar', number>> = {};
+    let ml = 0;
+    for (const liquid of ['semen', 'goo', 'nectar'] as const) {
+      const fromStats = safeRead(() => Number(statMillilitres?.[liquid]), NaN);
+      const fromState = safeRead(() => Number(stateMillilitres?.[liquid]), NaN);
+      const amount = Number.isFinite(fromStats) && fromStats >= 0
+        ? fromStats
+        : (Number.isFinite(fromState) && fromState >= 0 ? fromState : 0);
+      if (amount > 0.01) liquids[liquid] = amount;
+      ml += amount;
+    }
+
+    const statTotal = optionalNumber(safeRead(() => Number(stats?.currentMlByPart?.[part]), NaN));
+    if (statTotal !== null && statTotal >= 0) ml = statTotal;
+
+    let capacityMl = optionalNumber(safeRead(() => Number(stats?.capacitiesMl?.[part]), NaN));
+    if (capacityMl === null || capacityMl <= 0) {
+      capacityMl = optionalNumber(safeRead(() => Number(api?.getCapacityMl?.(part)), NaN));
+    }
+    if (capacityMl === null || capacityMl <= 0) {
+      const cfgCap = optionalNumber(safeRead(() => Number(win?.BodyLiquidPersistenceConfig?.capacityMl?.[part]), NaN));
+      capacityMl = cfgCap !== null && cfgCap > 0 ? cfgCap : BLP_DEFAULT_CAPACITIES[part];
+    }
+
+    const stage = projectBlpStage(ml, capacityMl);
+    const currentDecayMlPerHour = stage > 0 ? baseDecay * (multipliers[String(stage)] || 1) : 0;
+
+    const receivedFromStats = optionalNumber(safeRead(() => Number(stats?.receivedMlByPart?.[part]), NaN));
+    let receivedMl = receivedFromStats !== null && receivedFromStats >= 0 ? receivedFromStats : 0;
+    if (receivedFromStats === null) {
+      receivedMl = safeRead(() => {
+        const rec = blpState?.stats?.receivedMl?.[part];
+        if (!rec || typeof rec !== 'object') return 0;
+        let sum = 0;
+        for (const liquid of ['semen', 'goo', 'nectar'] as const) {
+          const value = Number(rec[liquid]);
+          if (Number.isFinite(value) && value > 0) sum += value;
+        }
+        return sum;
+      }, 0);
+    }
+
+    parts[part] = {
+      ml,
+      capacityMl,
+      stage,
+      currentDecayMlPerHour,
+      liquids,
+      receivedMl,
+    };
+    totalInternalMl += ml;
+  }
+
+  return {
+    active: true,
+    totalInternalMl,
+    baseDecayMlPerHour: baseDecay,
+    decayPointMultipliers: multipliers,
+    parts,
   };
 }
 

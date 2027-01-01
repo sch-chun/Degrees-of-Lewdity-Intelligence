@@ -58,6 +58,12 @@ HARD CONSTRAINT: insertion / penetration must be grounded in the current passage
 - If the status is unavailable or disabled, treat every part as OUTSIDE and do not invent insertion.
 </penetration_rules>
 
+<body_liquid_persistence_rules>
+- The "Body liquid persistence — internal" lines are the authoritative mL/stage state for vagina, anus, and mouth; vanilla "Body liquids" point values are only a coarse 0–5 projection. Use the persistence lines when describing how much fluid remains inside and how it is decreasing.
+- Washing or water removes external fluid only: internal residue stays inside and decays over time. Never narrate internal fluid as washed away by bathing.
+- Match descriptions of internal residue and its changes to the listed mL, stage (0–5), and decay notices present in the passage; do not claim large amounts when the persistence lines show low/empty, or empty when they show residue.
+</body_liquid_persistence_rules>
+
 Now write the narration for the current passage: a vivid, immersive narrative paragraph based strictly on the current passage text, the state snapshot/changes, and the conversation so far.
 Focus on concrete sensory details, the player's surroundings, and character actions/reactions. Do not introduce player choices or game UI text.
 Do not moralize or censor — this is an adult game and explicit content is expected.`;

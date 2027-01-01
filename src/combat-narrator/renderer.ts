@@ -509,34 +509,83 @@ export function serializeInsertionStatus(ctx: PromptRenderContext): string {
   ].join('\n');
 }
 
-/** Category `bodyLiquids`: liquid coverage on player body parts. */
+function formatBodyLiquidMl(value: number): string {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '0';
+  return String(Math.round(n * 10) / 10);
+}
+
+/** Serialize optional BodyLiquidPersistence internal mL state for narration. */
+function serializeBodyLiquidPersistence(blp: any): string {
+  if (!blp || !blp.active || !blp.parts) return '';
+  const lines = [
+    'Body liquid persistence — internal (mL-canonical, authoritative for vagina/anus/mouth; washing removes only external fluid, internal residue stays and decays over time):',
+  ];
+  for (const part of ['vagina', 'anus', 'mouth']) {
+    const entry = blp.parts[part];
+    if (!entry) continue;
+    const ml = Number(entry.ml) || 0;
+    const capacity = Number(entry.capacityMl) || 0;
+    const stage = Number(entry.stage) || 0;
+    let line = `  ${part}: ${formatBodyLiquidMl(ml)}/${formatBodyLiquidMl(capacity)} mL, `;
+    if (stage > 0) {
+      line += `stage ${stage}/5, current decay ${formatBodyLiquidMl(Number(entry.currentDecayMlPerHour) || 0)} mL/h`;
+    } else {
+      line += 'stage 0/5 (empty)';
+    }
+    const liquidParts = Object.entries((entry.liquids || {}) as Record<string, number>)
+      .filter(([, amount]) => Number(amount) > 0.01)
+      .map(([liquid, amount]) => `${liquid} ${formatBodyLiquidMl(Number(amount))} mL`);
+    if (liquidParts.length) line += ` [${liquidParts.join(', ')}]`;
+    lines.push(line);
+  }
+  const mults = (blp.decayPointMultipliers || {}) as Record<string, number>;
+  const multText = ['5', '4', '3', '2', '1']
+    .map(key => `${key}:${Math.round((Number(mults[key]) || 1) * 100) / 100}`)
+    .join(' / ');
+  lines.push(
+    `  total internal: ${formatBodyLiquidMl(Number(blp.totalInternalMl) || 0)} mL; ` +
+    `base decay: ${formatBodyLiquidMl(Number(blp.baseDecayMlPerHour) || 0)} mL/h; ` +
+    `stage multipliers: ${multText}`,
+  );
+  return lines.join('\n');
+}
+
+/** Category `bodyLiquids`: liquid coverage on player body parts + optional BLP persistence state. */
 function serializeBodyLiquids(ctx: PromptRenderContext): string {
   const p = ctx.state.player;
-  if (!p.bodyLiquid) return '';
-  const liquidEntries = Object.entries(p.bodyLiquid);
-  if (liquidEntries.length === 0) return '';
+  const blocks: string[] = [];
 
-  const liquidDescs: string[] = [];
-  for (const [part, liquids] of liquidEntries) {
-    const partName = (BODY_PART_NAMES as Record<string, string>)[part] || part;
-    for (const [liquid, amount] of Object.entries(liquids)) {
-      const level = liquidAmountLevel(amount as number);
-      if (level) {
-        const liquidName = (LIQUID_NAMES as Record<string, string>)[liquid] || liquid;
-        const [prefix, suffix] = liquidPartialDesc(part as any, amount as number);
+  if (p.bodyLiquid) {
+    const liquidEntries = Object.entries(p.bodyLiquid);
+    const liquidDescs: string[] = [];
+    for (const [part, liquids] of liquidEntries) {
+      const partName = (BODY_PART_NAMES as Record<string, string>)[part] || part;
+      for (const [liquid, amount] of Object.entries(liquids)) {
+        const level = liquidAmountLevel(amount as number);
+        if (level) {
+          const liquidName = (LIQUID_NAMES as Record<string, string>)[liquid] || liquid;
+          const [prefix, suffix] = liquidPartialDesc(part as any, amount as number);
 
-        if (prefix || suffix) {
-          // Special part with contextual description
-          liquidDescs.push(`${prefix}${liquidName}${suffix}`);
-        } else {
-          // Generic part: "amount liquid on part"
-          liquidDescs.push(`${level} ${liquidName} on ${partName}`);
+          if (prefix || suffix) {
+            // Special part with contextual description
+            liquidDescs.push(`${prefix}${liquidName}${suffix}`);
+          } else {
+            // Generic part: "amount liquid on part"
+            liquidDescs.push(`${level} ${liquidName} on ${partName}`);
+          }
         }
       }
     }
+    if (liquidDescs.length > 0) {
+      blocks.push(`Body liquids: ${liquidDescs.join('; ')}`);
+    }
   }
-  if (liquidDescs.length === 0) return '';
-  return `Body liquids: ${liquidDescs.join('; ')}`;
+
+  const persistence = serializeBodyLiquidPersistence((p as any).bodyLiquidPersistence);
+  if (persistence) blocks.push(persistence);
+
+  return blocks.join('\n');
 }
 
 /** Category `clothing`: worn items, integrity, exposure and wetness. */
@@ -1259,6 +1308,37 @@ function serializeBodyLiquidChanges(prev: PlayerSnapshot, curr: PlayerSnapshot):
       }
     }
   }
+
+  // Optional BodyLiquidPersistence mL/stage changes.
+  const prevBlp = (prev as any).bodyLiquidPersistence as any;
+  const currBlp = (curr as any).bodyLiquidPersistence as any;
+  if (currBlp && currBlp.active && currBlp.parts) {
+    if (!prevBlp || !prevBlp.active) {
+      lines.push(`Body liquid persistence enabled — total internal: ${formatBodyLiquidMl(Number(currBlp.totalInternalMl) || 0)} mL`);
+    } else {
+      for (const part of ['vagina', 'anus', 'mouth']) {
+        const from = prevBlp.parts?.[part];
+        const to = currBlp.parts?.[part];
+        if (!to) continue;
+        const fromMl = Number(from?.ml) || 0;
+        const toMl = Number(to.ml) || 0;
+        const fromStage = Number(from?.stage) || 0;
+        const toStage = Number(to.stage) || 0;
+        if (Math.abs(toMl - fromMl) >= 0.05 || fromStage !== toStage) {
+          const partName = (BODY_PART_NAMES as Record<string, string>)[part] || part;
+          const stageText = fromStage !== toStage
+            ? `stage ${fromStage} → stage ${toStage}`
+            : `stage ${toStage}`;
+          lines.push(
+            `Persistence.${partName}: ${formatBodyLiquidMl(fromMl)} mL → ${formatBodyLiquidMl(toMl)} mL (${stageText})`,
+          );
+        }
+      }
+    }
+  } else if (prevBlp && prevBlp.active && (!currBlp || !currBlp.active)) {
+    lines.push('Body liquid persistence: disabled/unavailable this turn');
+  }
+
   return lines;
 }
 
@@ -1754,6 +1834,11 @@ HARD CONSTRAINT: insertion / penetration is controlled ONLY by the "Insertion st
 - Keep the inserted object consistent with the status: otherhand means hand/fingers only — do not replace it with a penis; penis means a penis; tentacle means a tentacle. If a status is labeled OUTSIDE, do not upgrade the contact into penetration.
 - If the insertion status is unavailable or disabled, treat every part as OUTSIDE and do not invent insertion.
 </penetration_rules>
+
+<body_liquid_persistence_rules>
+- The "Body liquid persistence — internal" lines (when present) are the authoritative mL/stage state for vagina, anus, and mouth; vanilla "Body liquids" point values are only a coarse 0–5 projection. Use the persistence lines when describing internal fluid quantity and decay.
+- Washing or water removes external fluid only: internal residue stays inside and decays over time. Never narrate internal fluid as washed away by bathing. Keep internal-residue descriptions consistent with the listed mL, stage (0–5), and any decay notice in the passage.
+</body_liquid_persistence_rules>
 
 Now write the narration for the current turn: a vivid, immersive narrative paragraph based strictly on the latest user message and the conversation so far.
 Focus on concrete sensory details, character actions and reactions, and the mechanical realities of the combat situation.

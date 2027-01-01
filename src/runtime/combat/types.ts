@@ -12,6 +12,36 @@ export type LiquidType = 'semen' | 'goo' | 'nectar';
 // 身体部位液体覆盖状态
 export type BodyLiquidSnapshot = Partial<Record<LiquidType, number>>;
 
+/** One internal body part tracked by the BodyLiquidPersistence mod. */
+export interface BodyLiquidPersistencePartSnapshot {
+  /** Current canonical mL stored in this part. */
+  ml: number;
+  /** Configured capacity in mL (5 points = capacityMl). */
+  capacityMl: number;
+  /** Projected vanilla point stage: 0 (empty) or 1–5. */
+  stage: number;
+  /** Effective decay rate at the current stage, in mL/hour (0 when empty). */
+  currentDecayMlPerHour: number;
+  /** Canonical mL per liquid type (only positive amounts). */
+  liquids: Partial<Record<LiquidType, number>>;
+  /** Cumulative received mL recorded by the mod for this part. */
+  receivedMl: number;
+}
+
+/**
+ * Structured internal-liquid state read from the optional
+ * BodyLiquidPersistence mod. Null when that mod is not active.
+ */
+export interface BodyLiquidPersistenceSnapshot {
+  active: boolean;
+  totalInternalMl: number;
+  baseDecayMlPerHour: number;
+  /** Stage multipliers keyed by projected stage '1'..'5'. */
+  decayPointMultipliers: Record<string, number>;
+  /** Internal parts tracked by the mod (vagina / anus / mouth). */
+  parts: Record<string, BodyLiquidPersistencePartSnapshot>;
+}
+
 /** A single normalized mechanism event extracted from intent + delta. */
 export interface MechanismEvent {
   /** Hierarchical type, e.g. "milestone.virginity_loss", "contact.hand_engage". */
@@ -307,6 +337,8 @@ export interface PlayerSnapshot {
   cycle: PlayerCycleSnapshot;
 
   bodyLiquid: Record<string, BodyLiquidSnapshot>;
+  /** Optional BodyLiquidPersistence mod state (mL-canonical internal liquids). */
+  bodyLiquidPersistence: BodyLiquidPersistenceSnapshot | null;
   /** Active status effects relevant to combat. */
   effects: {
     dissociation: number;
