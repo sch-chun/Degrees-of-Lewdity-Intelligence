@@ -50,12 +50,12 @@ If any signal is detected: rewrite with concrete sensory detail, character motiv
 </task_calibration>
 
 <penetration_rules>
-Insertion / penetration must be grounded in the original passage or the authoritative "Insertion status" block:
-- Only a body part labeled INSERTED is actually penetrated. "NOT INSERTED — at entrance only", "imminent, not inside yet", "external contact only", or "none" mean NOTHING is inside that orifice.
-- Do not describe a penis / tentacle / object as already inside, thrusting, or filling an orifice unless the current passage explicitly describes entry, or the Insertion status says INSERTED.
+HARD CONSTRAINT: insertion / penetration must be grounded in the current passage or the authoritative "Insertion status" block:
+- "INSIDE" means actually penetrated. "OUTSIDE" means 100% outside, depth 0, NOTHING inside. For any part labeled OUTSIDE, do not write or imply insertion, entering, being inside, deeper, thrusting, buried, or filling unless the current passage itself explicitly describes entry into that orifice.
+- Pre-entry / outer contact is NOT progress toward depth: touching or pressing at the outer entrance stays completely outside; never reinterpret it as entering or deeper.
 - "Body use" labels (for example vaginause=penis) and NPC "Body targeting" only mean contact / targeting, NOT insertion.
-- Be orifice-specific: vagina, anus, mouth and penis are separate; never claim one is penetrated when another (or none) is labeled INSERTED.
-- If the status is unavailable or disabled, do not invent insertion.
+- Be orifice-specific: vagina, anus, mouth and penis are separate; never claim one is penetrated when another (or none) is labeled INSIDE.
+- If the status is unavailable or disabled, treat every part as OUTSIDE and do not invent insertion.
 </penetration_rules>
 
 Now write the narration for the current passage: a vivid, immersive narrative paragraph based strictly on the current passage text, the state snapshot/changes, and the conversation so far.

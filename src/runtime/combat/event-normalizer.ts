@@ -523,13 +523,18 @@ function extractPenetrationEvents(ctx: ExtractionContext, out: MechanismEvent[])
       // Insertion ended (withdrawn to none/entrance/imminent or contact).
       eventType = 'penetration.end';
     } else if (currPhase === 'entrance' || currPhase === 'imminent') {
-      // Approaching the entrance — explicitly NOT penetration yet.
-      eventType = 'penetration.approach';
+      // External contact at the outer entrance only — NOT penetration/entry.
+      eventType = 'outer_contact.at_entrance';
     } else if (prevPhase === 'entrance' || prevPhase === 'imminent') {
-      eventType = 'penetration.approach_end';
+      eventType = 'outer_contact.ended';
     }
 
     if (!eventType) continue;
+
+    // Use unambiguous OUTSIDE/INSIDE wording in the serialized delta so
+    // models cannot read entrance/imminent states as depth or insertion.
+    const phaseLabel = (phase: PenetrationPhase): string =>
+      phase === 'penetrated' ? 'inside' : phase === 'none' ? 'outside' : 'outside_at_entrance';
 
     out.push({
       eventType,
@@ -540,8 +545,8 @@ function extractPenetrationEvents(ctx: ExtractionContext, out: MechanismEvent[])
         bodyPart: change.field,
         from: change.from,
         to: change.to,
-        fromPhase: prevPhase,
-        toPhase: currPhase,
+        fromPhase: phaseLabel(prevPhase),
+        toPhase: phaseLabel(currPhase),
       },
       outcome: 'observed',
       evidence: [`player.bodyState.${change.field}`],

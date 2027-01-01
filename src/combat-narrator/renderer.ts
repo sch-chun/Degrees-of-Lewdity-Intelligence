@@ -460,8 +460,8 @@ function serializePlayerBody(ctx: PromptRenderContext): string {
   return lines.join('\n');
 }
 
-function describeInsertionEntry(entry: PlayerInsertionEntry | undefined): string {
-  if (!entry) return 'NOT INSERTED — unknown (no state; do not invent insertion)';
+function describeInsertionEntry(part: string, entry: PlayerInsertionEntry | undefined): string {
+  if (!entry) return `OUTSIDE — unknown (no state; nothing is inside the ${part}; do not invent insertion)`;
   const details: string[] = [];
   if (entry.state) details.push(`state=${entry.state}`);
   if (entry.use) details.push(`use=${entry.use}`);
@@ -477,34 +477,35 @@ function describeInsertionEntry(entry: PlayerInsertionEntry | undefined): string
   const suffix = details.length ? ` (${details.join(', ')})` : '';
   switch (entry.phase) {
     case 'inserted':
-      return `INSERTED${objectNote}${suffix}`;
+      return `INSIDE — currently inserted / penetrated${objectNote}${suffix}`;
     case 'at_entrance':
-      return `NOT INSERTED — at entrance only${suffix}`;
+      return `OUTSIDE — tip only touching the outer entrance, depth 0, has NOT entered${suffix}. Nothing is inside the ${part}.`;
     case 'imminent':
-      return `NOT INSERTED — imminent, not inside yet${suffix}`;
+      return `OUTSIDE — pressing/positioned at the outer entrance, depth 0, has NOT entered${suffix}. Nothing is inside the ${part}.`;
     case 'contact':
-      return `NOT INSERTED — external contact only${suffix}`;
+      return `OUTSIDE — outer contact/rubbing only, depth 0, has NOT entered${suffix}. Nothing is inside the ${part}.`;
     default:
-      return `NOT INSERTED — none${suffix}`;
+      return `OUTSIDE — empty / not in contact, depth 0${suffix}. Nothing is inside the ${part}.`;
   }
 }
 
 /**
  * Compact authoritative insertion summary sent EVERY turn (like climax
- * status). Prevents the narrator from treating `bodyUse` / `bodyState`
- * entrance states or NPC targeting as actual penetration.
+ * status). Uses explicit INSIDE/OUTSIDE labels (avoiding ambiguous words
+ * like "approach" or "imminent") so weak models cannot mistake pre-entry
+ * contact for penetration or depth.
  */
 export function serializeInsertionStatus(ctx: PromptRenderContext): string {
   const ins = ctx.state.player?.insertion;
   if (!ins) {
-    return 'Insertion status (authoritative): unavailable — do not write any insertion or penetration this turn.';
+    return 'Insertion status — HARD CONSTRAINT: unavailable this turn. Treat every part as OUTSIDE; do not write any insertion, entry, or penetration.';
   }
   return [
-    'Insertion status (authoritative — only "INSERTED" means actually inside; any "NOT INSERTED" label forbids writing anything as inside or thrusting):',
-    `- vagina: ${describeInsertionEntry(ins.vagina)}`,
-    `- anus: ${describeInsertionEntry(ins.anus)}`,
-    `- mouth: ${describeInsertionEntry(ins.mouth)}`,
-    `- penis: ${describeInsertionEntry(ins.penis)}`,
+    'Insertion status — HARD CONSTRAINT for this turn (INSIDE = actually penetrated; OUTSIDE = 100% outside, depth 0; never describe an OUTSIDE part as inserted, entering, deeper, thrusting, or inside):',
+    `- vagina: ${describeInsertionEntry('vagina', ins.vagina)}`,
+    `- anus: ${describeInsertionEntry('anus', ins.anus)}`,
+    `- mouth: ${describeInsertionEntry('mouth', ins.mouth)}`,
+    `- penis: ${describeInsertionEntry('penis', ins.penis)}`,
   ].join('\n');
 }
 
@@ -1743,15 +1744,15 @@ Ejaculation / climax timing is controlled by the game state, never by your own p
 </climax_rules>
 
 <penetration_rules>
-Insertion / penetration is controlled by the game state, never by your own pacing, anticipation, or implication. Follow the "Insertion status" block and the Mechanism events strictly:
-- Only a body part labeled INSERTED is actually penetrated. Labels "NOT INSERTED — at entrance only", "imminent, not inside yet", "external contact only", or "none" mean NOTHING is inside that orifice.
-- When a part is NOT INSERTED, you may describe pressing against the entrance, rubbing, teasing, or attempting to enter — but MUST NOT describe a penis / tentacle / object as already inside, thrusting inside, filling the orifice, or having entered. Never write insertion unless the status says INSERTED or a [penetration.start] event appears in this turn.
+HARD CONSTRAINT: insertion / penetration is controlled ONLY by the "Insertion status" block and Mechanism events, never by your own pacing, anticipation, or implication.
+- "INSIDE" means actually penetrated. "OUTSIDE" means 100% outside, depth 0, NOTHING inside. For every part labeled OUTSIDE, it is FORBIDDEN to write or imply insertion, entry, having entered, being inside, deeper, thrusting, buried, filling, sliding in, or pushing deeper. You may only describe external contact at the outer entrance, rubbing, or positioning.
+- Never reinterpret pre-entry contact as depth or progress into the body. The object stays completely outside until an actual [penetration.start] event appears this turn.
+- ONLY [penetration.start] permits narrating the act of entry this turn, and only for the body part named in that event. [outer_contact.at_entrance] means external touching at the outer entrance only — depth 0, NOT entry, NOT deeper. [outer_contact.ended] means outer contact stopped — still NOT inserted. [penetration.end] means withdrawal — the part is OUTSIDE again. [penetration.intensify] means deeper/expanded ONLY while the status is INSIDE.
 - "Body use" (for example vaginause=penis or penisuse=othervagina) and NPC "Body targeting" only mean body-part contact / targeting; they are NOT proof of insertion and must never be treated as penetration evidence.
-- Only [penetration.start] means insertion happens in this passage — narrate the entry itself. [penetration.approach] / [penetration.approach_end] are only approaching or cancelling at the entrance, NOT insertion. [penetration.end] means withdrawal / insertion ends. [penetration.intensify] means deeper or expanded while already inserted.
-- If the status changes from NOT INSERTED to INSERTED this turn, describe the transition from outside to inside before any internal sensation. If it changes to NOT INSERTED or [penetration.end] appears, describe withdrawal or the end of insertion. If unchanged, keep the existing inserted / not-inserted state consistent with the status.
-- Be orifice-specific: vagina, anus, mouth and penis are separate; never claim one is penetrated when another (or none) is labeled INSERTED.
-- Keep the inserted object consistent with the status: otherhand means hand/fingers only — do not replace it with a penis; penis means a penis; tentacle means a tentacle. If a status is labeled NOT INSERTED, do not upgrade the contact into penetration.
-- If the insertion status is unavailable or disabled, do not invent insertion.
+- If the status changes from OUTSIDE to INSIDE this turn (with [penetration.start]), describe the transition from outside to inside before any internal sensation. Otherwise never write entry. If it changes from INSIDE to OUTSIDE or [penetration.end] appears, describe withdrawal or the end of insertion. If unchanged, keep the exact OUTSIDE/INSIDE state consistent.
+- Be orifice-specific: vagina, anus, mouth and penis are separate; never claim one is penetrated when another (or none) is labeled INSIDE.
+- Keep the inserted object consistent with the status: otherhand means hand/fingers only — do not replace it with a penis; penis means a penis; tentacle means a tentacle. If a status is labeled OUTSIDE, do not upgrade the contact into penetration.
+- If the insertion status is unavailable or disabled, treat every part as OUTSIDE and do not invent insertion.
 </penetration_rules>
 
 Now write the narration for the current turn: a vivid, immersive narrative paragraph based strictly on the latest user message and the conversation so far.
