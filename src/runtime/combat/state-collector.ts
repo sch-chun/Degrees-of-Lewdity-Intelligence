@@ -15,6 +15,8 @@ import type {
   StateSnapshot,
   WorldSnapshot,
   PlayerSnapshot,
+  PlayerInsertionSnapshot,
+  InsertionPhase,
   NpcSnapshot,
   NamedNpcContext,
   CombatSnapshot,
@@ -205,6 +207,76 @@ function finiteNumber(value: any, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+/** Normalize a DoL body-use/body-state token; returns '' for empty/none. */
+function normalizeBodyToken(raw: any): string {
+  if (raw === 0 || raw == null) return '';
+  const value = String(raw).trim().toLowerCase();
+  if (!value || value === '0' || value === 'none') return '';
+  return value;
+}
+
+/**
+ * Conservative insertion classification:
+ * - explicit `*penetrated*` / tentacle states → inserted
+ * - `entrance` / `imminent` → pre-penetration (NOT inserted)
+ * - rubbing/kissing/contact-only states, or `*use` alone → contact only
+ * - a few DoL activity states imply actual insertion per orifice
+ *   (mouth: penis / tentacle; vagina: otherhand; penis: othervagina/otheranus/othermouth)
+ */
+function classifyInsertionPhase(part: string, stateRaw: any, useRaw: any): InsertionPhase {
+  const state = normalizeBodyToken(stateRaw);
+  const use = normalizeBodyToken(useRaw);
+  if (!state) return use ? 'contact' : 'none';
+  if (state.includes('entrance')) return 'at_entrance';
+  if (state.includes('imminent')) return 'imminent';
+  if (state.includes('penetrated') || state.includes('penetrating')) return 'inserted';
+  if (state === 'tentacle' || state === 'tentacledeep') return 'inserted';
+
+  if (
+    state.includes('rub') ||
+    state.includes('kiss') ||
+    state.includes('thigh') ||
+    state.includes('cheek') ||
+    state.includes('feet') ||
+    state.includes('breast') ||
+    state.includes('nipple') ||
+    state.includes('clit') ||
+    state.includes('stroker') ||
+    state.includes('struggle')
+  ) {
+    return 'contact';
+  }
+
+  if (part === 'mouth' && state === 'penis') return 'inserted';
+  if (part === 'vagina' && state === 'otherhand') return 'inserted';
+  if (part === 'anus' && state === 'otherhand') return 'inserted';
+  if (part === 'penis' && (state === 'othervagina' || state === 'otheranus' || state === 'othermouth')) {
+    return 'inserted';
+  }
+  return 'contact';
+}
+
+function collectInsertionStatus(
+  bodyState: Record<string, string | number>,
+  bodyUse: Record<string, string | number>,
+): PlayerInsertionSnapshot {
+  const parts: Array<['mouth' | 'vagina' | 'anus' | 'penis', string, string]> = [
+    ['mouth', 'mouthstate', 'mouthuse'],
+    ['vagina', 'vaginastate', 'vaginause'],
+    ['anus', 'anusstate', 'anususe'],
+    ['penis', 'penisstate', 'penisuse'],
+  ];
+  const result = {} as PlayerInsertionSnapshot;
+  for (const [part, stateKey, useKey] of parts) {
+    result[part] = {
+      phase: classifyInsertionPhase(part, bodyState[stateKey], bodyUse[useKey]),
+      state: normalizeBodyToken(bodyState[stateKey]),
+      use: normalizeBodyToken(bodyUse[useKey]),
+    };
+  }
+  return result;
+}
+
 function collectPlayer(V: Record<string, any>): PlayerSnapshot {
   const P: Record<string, any> = safeRead(() => V.player ?? {}, {});
 
@@ -230,6 +302,9 @@ function collectPlayer(V: Record<string, any>): PlayerSnapshot {
   for (const key of BODY_STATUS_KEYS) {
     bodyStatus[key] = safeRead(() => V[key], 0);
   }
+
+  // Derived authoritative insertion status (never confuse bodyUse with insertion).
+  const insertion = collectInsertionStatus(bodyState, bodyUse);
 
   // Bruises (only keep non-zero)
   const bruises: Record<string, number> = {};
@@ -297,6 +372,7 @@ function collectPlayer(V: Record<string, any>): PlayerSnapshot {
     orgasmCount: safeRead(() => V.orgasmcount, 0),
     bodyUse,
     bodyState,
+    insertion,
     bodyStatus,
     bruises,
     wetness: {

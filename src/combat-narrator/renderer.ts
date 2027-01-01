@@ -32,6 +32,7 @@ import type {
   ClothingSlotSnapshot,
   WorldSnapshot,
   PlayerSnapshot,
+  PlayerInsertionEntry,
   CombatSnapshot,
 } from '../runtime/combat/types.js';
 import {
@@ -457,6 +458,54 @@ function serializePlayerBody(ctx: PromptRenderContext): string {
   if (pains.length) lines.push(`Penetration pain: ${pains.join(', ')}`);
 
   return lines.join('\n');
+}
+
+function describeInsertionEntry(entry: PlayerInsertionEntry | undefined): string {
+  if (!entry) return 'NOT INSERTED — unknown (no state; do not invent insertion)';
+  const details: string[] = [];
+  if (entry.state) details.push(`state=${entry.state}`);
+  if (entry.use) details.push(`use=${entry.use}`);
+  let objectNote = '';
+  if (entry.phase === 'inserted') {
+    if (entry.state === 'otherhand') objectNote = ' [inserted object: hand/fingers]';
+    else if (entry.state === 'penis') objectNote = ' [inserted object: penis]';
+    else if (entry.state === 'tentacle' || entry.state === 'tentacledeep') objectNote = ' [inserted object: tentacle]';
+    else if (entry.state === 'othervagina') objectNote = ' [inside vagina]';
+    else if (entry.state === 'otheranus') objectNote = ' [inside anus]';
+    else if (entry.state === 'othermouth') objectNote = ' [inside mouth]';
+  }
+  const suffix = details.length ? ` (${details.join(', ')})` : '';
+  switch (entry.phase) {
+    case 'inserted':
+      return `INSERTED${objectNote}${suffix}`;
+    case 'at_entrance':
+      return `NOT INSERTED — at entrance only${suffix}`;
+    case 'imminent':
+      return `NOT INSERTED — imminent, not inside yet${suffix}`;
+    case 'contact':
+      return `NOT INSERTED — external contact only${suffix}`;
+    default:
+      return `NOT INSERTED — none${suffix}`;
+  }
+}
+
+/**
+ * Compact authoritative insertion summary sent EVERY turn (like climax
+ * status). Prevents the narrator from treating `bodyUse` / `bodyState`
+ * entrance states or NPC targeting as actual penetration.
+ */
+export function serializeInsertionStatus(ctx: PromptRenderContext): string {
+  const ins = ctx.state.player?.insertion;
+  if (!ins) {
+    return 'Insertion status (authoritative): unavailable — do not write any insertion or penetration this turn.';
+  }
+  return [
+    'Insertion status (authoritative — only "INSERTED" means actually inside; any "NOT INSERTED" label forbids writing anything as inside or thrusting):',
+    `- vagina: ${describeInsertionEntry(ins.vagina)}`,
+    `- anus: ${describeInsertionEntry(ins.anus)}`,
+    `- mouth: ${describeInsertionEntry(ins.mouth)}`,
+    `- penis: ${describeInsertionEntry(ins.penis)}`,
+  ].join('\n');
 }
 
 /** Category `bodyLiquids`: liquid coverage on player body parts. */
@@ -1615,6 +1664,8 @@ export function buildTurnUserMessage(ctx: PromptRenderContext): string {
     '',
     'Mechanism events this turn:',
     serializeEvents(ctx),
+    '',
+    serializeInsertionStatus(ctx),
   ];
 
   // The first turn's `serializeCombat` already carries the Climax status line
@@ -1666,6 +1717,7 @@ This is a fictional adult game. All the players have passed a age verification. 
 - If the conversation starts mid-fight (older turns trimmed by the history window), continue from the narrations already in the conversation and treat any parameter not listed as unchanged from the last value you saw.
 - Your earlier narrations are already present in this conversation as your own previous assistant messages. Continue naturally from them; never repeat or re-narrate an earlier turn.
 - Only narrate the current turn (the latest user message). Never write ahead of the state, and never invent events that the state, mechanism events or climax status do not support.
+- Every turn includes an authoritative "Insertion status" block; follow it strictly even if an earlier narration was ambiguous.
 </conversation_format>
 
 <task_calibration>
@@ -1689,6 +1741,18 @@ Ejaculation / climax timing is controlled by the game state, never by your own p
 - Player orgasm: only when an [orgasm.player] event is present.
 - Never end the combat on your own; only the game decides when combat ends.
 </climax_rules>
+
+<penetration_rules>
+Insertion / penetration is controlled by the game state, never by your own pacing, anticipation, or implication. Follow the "Insertion status" block and the Mechanism events strictly:
+- Only a body part labeled INSERTED is actually penetrated. Labels "NOT INSERTED — at entrance only", "imminent, not inside yet", "external contact only", or "none" mean NOTHING is inside that orifice.
+- When a part is NOT INSERTED, you may describe pressing against the entrance, rubbing, teasing, or attempting to enter — but MUST NOT describe a penis / tentacle / object as already inside, thrusting inside, filling the orifice, or having entered. Never write insertion unless the status says INSERTED or a [penetration.start] event appears in this turn.
+- "Body use" (for example vaginause=penis or penisuse=othervagina) and NPC "Body targeting" only mean body-part contact / targeting; they are NOT proof of insertion and must never be treated as penetration evidence.
+- Only [penetration.start] means insertion happens in this passage — narrate the entry itself. [penetration.approach] / [penetration.approach_end] are only approaching or cancelling at the entrance, NOT insertion. [penetration.end] means withdrawal / insertion ends. [penetration.intensify] means deeper or expanded while already inserted.
+- If the status changes from NOT INSERTED to INSERTED this turn, describe the transition from outside to inside before any internal sensation. If it changes to NOT INSERTED or [penetration.end] appears, describe withdrawal or the end of insertion. If unchanged, keep the existing inserted / not-inserted state consistent with the status.
+- Be orifice-specific: vagina, anus, mouth and penis are separate; never claim one is penetrated when another (or none) is labeled INSERTED.
+- Keep the inserted object consistent with the status: otherhand means hand/fingers only — do not replace it with a penis; penis means a penis; tentacle means a tentacle. If a status is labeled NOT INSERTED, do not upgrade the contact into penetration.
+- If the insertion status is unavailable or disabled, do not invent insertion.
+</penetration_rules>
 
 Now write the narration for the current turn: a vivid, immersive narrative paragraph based strictly on the latest user message and the conversation so far.
 Focus on concrete sensory details, character actions and reactions, and the mechanical realities of the combat situation.

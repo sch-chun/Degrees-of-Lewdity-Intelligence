@@ -15,6 +15,7 @@ import {
   serializePlayer,
   serializeNpcs,
   serializeStateChanges,
+  serializeInsertionStatus,
 } from '../combat-narrator/renderer.js';
 import type { CombatInfoToggles } from '../combat-narrator/info-categories.js';
 import type { StateSnapshot } from '../runtime/combat/index.js';
@@ -34,6 +35,7 @@ This is a fictional adult game. All the players have passed an age verification.
 - The "Fertility cycle" and "Pregnancy" lines are physiological background. If Pregnancy says "not known to the character", never reveal or hint at it in your narration.
 - Your earlier narrations are already present in this conversation as your own previous assistant messages. Continue naturally from them; never repeat or re-narrate an earlier passage.
 - Only narrate the current passage (the latest user message). Do not choose options, resolve checks, advance to a future passage, or invent outcomes that the passage and state do not support.
+- Every turn includes an authoritative "Insertion status" block; follow it strictly and do not invent insertion not supported by the passage or status.
 </conversation_format>
 
 <task_calibration>
@@ -46,6 +48,15 @@ Before generating, scan your draft for these failure modes and reject them:
 - Contradicting an earlier message (e.g. forgetting a value that was never reported as changed)
 If any signal is detected: rewrite with concrete sensory detail, character motivation, and accuracy to the passage.
 </task_calibration>
+
+<penetration_rules>
+Insertion / penetration must be grounded in the original passage or the authoritative "Insertion status" block:
+- Only a body part labeled INSERTED is actually penetrated. "NOT INSERTED — at entrance only", "imminent, not inside yet", "external contact only", or "none" mean NOTHING is inside that orifice.
+- Do not describe a penis / tentacle / object as already inside, thrusting, or filling an orifice unless the current passage explicitly describes entry, or the Insertion status says INSERTED.
+- "Body use" labels (for example vaginause=penis) and NPC "Body targeting" only mean contact / targeting, NOT insertion.
+- Be orifice-specific: vagina, anus, mouth and penis are separate; never claim one is penetrated when another (or none) is labeled INSERTED.
+- If the status is unavailable or disabled, do not invent insertion.
+</penetration_rules>
 
 Now write the narration for the current passage: a vivid, immersive narrative paragraph based strictly on the current passage text, the state snapshot/changes, and the conversation so far.
 Focus on concrete sensory details, the player's surroundings, and character actions/reactions. Do not introduce player choices or game UI text.
@@ -111,6 +122,9 @@ export function buildSceneUserMessage(ctx: SceneRenderContext): string {
   }
 
   sections.push(`<current_passage>\n${serializeCurrentPassage(ctx)}\n</current_passage>`);
+
+  const toggleCtx = { state: ctx.state, infoToggles: ctx.infoToggles } as PromptRenderContext;
+  sections.push(serializeInsertionStatus(toggleCtx));
 
   if (!isFirst) {
     const changes = serializeStateChanges(prev, ctx.state, ctx.infoToggles);

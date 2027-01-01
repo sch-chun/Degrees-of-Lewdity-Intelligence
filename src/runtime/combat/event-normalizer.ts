@@ -452,48 +452,47 @@ function extractContactEvents(ctx: ExtractionContext, out: MechanismEvent[]): vo
 
 type PenetrationPhase = 'none' | 'entrance' | 'imminent' | 'penetrated';
 
-const PENETRATION_PHASE_RANK: Record<PenetrationPhase, number> = {
-  none: 0,
-  entrance: 1,
-  imminent: 2,
-  penetrated: 3,
-};
-
 /**
  * Classify DoL body-state strings into coarse penetration phases.
  *
- * Uses suffix-style heuristics (`*entrance`, `*imminent`, `*penetrated`)
- * plus a conservative fallback for long-tail "other*" / "tentacle*" states.
+ * Mirrors the conservative mapping in StateCollector:
+ * - only explicit `*penetrated*` / tentacle states or known inserted activity
+ *   states count as `penetrated`;
+ * - `entrance` / `imminent` are pre-penetration (NOT insertion);
+ * - rubbing/kissing/contact states and purely external mouth/vagina contact
+ *   are ignored, so `penetration.start` is never emitted while nothing is
+ *   actually inside.
  */
-function classifyPenetrationPhase(raw: any): PenetrationPhase {
+function classifyPenetrationPhase(raw: any, field?: string): PenetrationPhase {
   if (raw === 0 || raw == null) return 'none';
 
   const value = String(raw).trim().toLowerCase();
   if (!value || value === '0' || value === 'none' || value === 'rest') return 'none';
 
-  // Explicitly keep kiss states out of penetration semantics.
-  if (value.includes('kiss')) return 'none';
-
   if (value.includes('entrance')) return 'entrance';
   if (value.includes('imminent')) return 'imminent';
   if (value.includes('penetrated') || value.includes('penetrating')) return 'penetrated';
+  if (value === 'tentacle' || value === 'tentacledeep') return 'penetrated';
 
-  // Cover common ongoing states without explicit suffixes.
   if (
-    value.startsWith('other') ||
-    value.includes('tentacle') ||
-    value === 'penis' ||
-    value === 'vagina' ||
-    value === 'anus' ||
-    value === 'mouth'
+    value.includes('rub') ||
+    value.includes('kiss') ||
+    value.includes('thigh') ||
+    value.includes('cheek') ||
+    value.includes('feet') ||
+    value.includes('breast') ||
+    value.includes('nipple') ||
+    value.includes('clit') ||
+    value.includes('stroker') ||
+    value.includes('struggle')
   ) {
-    // Non-penetrative body contact: rub, thigh/cheek friction, feet.
-    if (
-      value.includes('rub') ||
-      value.includes('thigh') ||
-      value.includes('cheek') ||
-      value.includes('feet')
-    ) return 'none';
+    return 'none';
+  }
+
+  const part = (field ?? '').replace(/state$/, '');
+  if (part === 'mouth' && value === 'penis') return 'penetrated';
+  if ((part === 'vagina' || part === 'anus') && value === 'otherhand') return 'penetrated';
+  if (part === 'penis' && (value === 'othervagina' || value === 'otheranus' || value === 'othermouth')) {
     return 'penetrated';
   }
 
@@ -504,70 +503,51 @@ function extractPenetrationEvents(ctx: ExtractionContext, out: MechanismEvent[])
   const { delta } = ctx;
 
   for (const change of delta.bodyStateChanges) {
-    const prevPhase = classifyPenetrationPhase(change.from);
-    const currPhase = classifyPenetrationPhase(change.to);
+    const prevPhase = classifyPenetrationPhase(change.from, change.field);
+    const currPhase = classifyPenetrationPhase(change.to, change.field);
 
-    if (prevPhase === 'none' && currPhase !== 'none') {
-      out.push({
-        eventType: 'penetration.start',
-        actorSlot: null,
-        targetSlot: -1,
-        intent: {},
-        delta: {
-          bodyPart: change.field,
-          from: change.from,
-          to: change.to,
-          fromPhase: prevPhase,
-          toPhase: currPhase,
-        },
-        outcome: 'observed',
-        evidence: [`player.bodyState.${change.field}`],
-        provenance: 'bodystate_diff',
-        priority: PRIORITY.PENETRATION,
-      });
-    } else if (prevPhase !== 'none' && currPhase === 'none') {
-      out.push({
-        eventType: 'penetration.end',
-        actorSlot: null,
-        targetSlot: -1,
-        intent: {},
-        delta: {
-          bodyPart: change.field,
-          from: change.from,
-          to: change.to,
-          fromPhase: prevPhase,
-          toPhase: currPhase,
-        },
-        outcome: 'observed',
-        evidence: [`player.bodyState.${change.field}`],
-        provenance: 'bodystate_diff',
-        priority: PRIORITY.PENETRATION,
-      });
-    } else if (prevPhase !== 'none' && currPhase !== 'none' && change.from !== change.to) {
-      const prevRank = PENETRATION_PHASE_RANK[prevPhase];
-      const currRank = PENETRATION_PHASE_RANK[currPhase];
-      const eventType = currRank > prevRank
-        ? 'penetration.intensify'
-        : 'penetration.switch';
-
-      out.push({
-        eventType,
-        actorSlot: null,
-        targetSlot: -1,
-        intent: {},
-        delta: {
-          bodyPart: change.field,
-          from: change.from,
-          to: change.to,
-          fromPhase: prevPhase,
-          toPhase: currPhase,
-        },
-        outcome: 'observed',
-        evidence: [`player.bodyState.${change.field}`],
-        provenance: 'bodystate_diff',
-        priority: PRIORITY.PENETRATION,
-      });
+    if (prevPhase === currPhase && !(prevPhase === 'penetrated' && change.from !== change.to)) {
+      continue;
     }
+
+    let eventType: string | null = null;
+    if (currPhase === 'penetrated') {
+      if (prevPhase === 'penetrated') {
+        // Already inserted; raw state changed (e.g. penetrated → doublepenetrated).
+        eventType = 'penetration.intensify';
+      } else {
+        // Actual entry from outside/entrance/imminent into penetration.
+        eventType = 'penetration.start';
+      }
+    } else if (prevPhase === 'penetrated') {
+      // Insertion ended (withdrawn to none/entrance/imminent or contact).
+      eventType = 'penetration.end';
+    } else if (currPhase === 'entrance' || currPhase === 'imminent') {
+      // Approaching the entrance — explicitly NOT penetration yet.
+      eventType = 'penetration.approach';
+    } else if (prevPhase === 'entrance' || prevPhase === 'imminent') {
+      eventType = 'penetration.approach_end';
+    }
+
+    if (!eventType) continue;
+
+    out.push({
+      eventType,
+      actorSlot: null,
+      targetSlot: -1,
+      intent: {},
+      delta: {
+        bodyPart: change.field,
+        from: change.from,
+        to: change.to,
+        fromPhase: prevPhase,
+        toPhase: currPhase,
+      },
+      outcome: 'observed',
+      evidence: [`player.bodyState.${change.field}`],
+      provenance: 'bodystate_diff',
+      priority: PRIORITY.PENETRATION,
+    });
   }
 }
 

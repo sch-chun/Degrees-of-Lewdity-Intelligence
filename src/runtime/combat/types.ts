@@ -238,6 +238,26 @@ export interface PlayerPenetrationPainSnapshot {
   penis: number;
 }
 
+/** Coarse insertion phase derived from DoL `*state` strings. */
+export type InsertionPhase = 'inserted' | 'at_entrance' | 'imminent' | 'contact' | 'none';
+
+/** Derived insertion state for one body part (see state-collector). */
+export interface PlayerInsertionEntry {
+  phase: InsertionPhase;
+  /** Normalized raw DoL `*state` token ('' when unset/none). */
+  state: string;
+  /** Normalized raw DoL `*use` token ('' when unset/none). */
+  use: string;
+}
+
+/** Authoritative current insertion status for player orifices/penis. */
+export interface PlayerInsertionSnapshot {
+  mouth: PlayerInsertionEntry;
+  vagina: PlayerInsertionEntry;
+  anus: PlayerInsertionEntry;
+  penis: PlayerInsertionEntry;
+}
+
 /** Player combat-relevant state. */
 export interface PlayerSnapshot {
   gender: string;
@@ -265,6 +285,8 @@ export interface PlayerSnapshot {
   bodyUse: Record<string, string | number>;
   /** Body-part detailed state (e.g. vaginastate → "penetrated"). */
   bodyState: Record<string, string | number>;
+  /** Derived insertion status — only `phase === 'inserted'` means actually inside. */
+  insertion: PlayerInsertionSnapshot;
   /**
    * Extra body status flags not covered by bodyUse/bodyState:
    * head/front/back/chest restraint & swarm coverage, nipple states,
